@@ -126,6 +126,8 @@ my $NeedPostCmd;
 my $Hosts;
 my $SigName;
 my $FailCleanup = 0;
+my $Saved       = 0;
+my $Saving      = 0;
 my $Abort = 0;
 my $LockFd;
 
@@ -1570,7 +1572,7 @@ sub catch_signal
     return if ( $Pid != $$ );
 
     $SIG{$sigName} = 'IGNORE';
-    UserCommandRun("DumpPostUserCmd") if ( $NeedPostCmd );
+    UserCommandRun("DumpPostUserCmd") if ( $NeedPostCmd && !$Saved );
     if ( $XferLOG ) {
         $XferLOG->write(\"exiting after signal $sigName\n");
     } elsif ( $opts{v} ) {
@@ -1600,6 +1602,14 @@ sub catch_signal
     #
     ReadBackups();
     exit(1) if ( !defined($newBkupNum) || !@Backups || $Backups[-1]{num} != $newBkupNum );
+    if ( $Saved || $Saving && $Backups[-1]{type} eq $type ) {
+        #
+        # The new backup is complete, and in the list.  The expiry and the reference counts are finished by the next
+        # backup or by BackupPC_nightly.
+        #
+        print("$type backup complete\n");
+        exit(1);
+    }
     BackupFailCleanup();
 }
 
@@ -1707,12 +1717,16 @@ sub BackupFailCleanup
 
     if ( $BackupCase == 4 && ($lastBkupType eq "partial" || $lastBkupType eq "active") ) {
         #
-        # Delete the prior backup #n, so that its deltas are merged into #n-1
+        # Delete the prior backup #n, so that its deltas are merged into #n-1.  If we are stopped at the end, this was
+        # done already, and $lastBkupIdx refers to another backup.
         #
-        print($LogFd $bpc->timeStamp, "Removing prior partial backup #$lastBkupNum\n");
-        $XferLOG->write(\"Removing prior partial backup #$lastBkupNum\n");
-        BackupRemove($client, $lastBkupIdx, 1);
-        $Backups[-1]{type} = "partial" if ( @Backups );
+        my($idx) = grep({ $Backups[$_]{num} == $lastBkupNum } 0 .. $#Backups);
+        if ( defined($idx) ) {
+            print($LogFd $bpc->timeStamp, "Removing prior partial backup #$lastBkupNum\n");
+            $XferLOG->write(\"Removing prior partial backup #$lastBkupNum\n");
+            BackupRemove($client, $idx, 1);
+        }
+        $Backups[-1]{type} = "partial" if ( @Backups && $Backups[-1]{num} == $newBkupNum );
     } elsif ( $BackupCase == 4 && $nFilesTotal == 0 && $bpc->BackupIsEmpty($checkDir) && RenameUndo() ) {
         #
         # Nothing was changed, so the previous backup is the last one again.  Otherwise, its number
@@ -2137,7 +2151,8 @@ sub BackupSave
     #
     # Save the main backups file
     #
-    $bpc->BackupInfoWrite($client, @Backups);
+    $Saving = 1;
+    $Saved  = 1 if ( !defined($bpc->BackupInfoWrite($client, @Backups)) );
     #
     # Save just this backup's info in case the main backups file
     # gets corrupted

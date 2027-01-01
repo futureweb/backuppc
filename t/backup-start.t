@@ -385,6 +385,33 @@ subtest(
     }
 );
 
+#
+# The last backup is partial, and the one before isn't filled.  At the end of the next backup, the partial one is
+# removed.  If this backup is stopped after that, no other backup must be removed.
+#
+foreach my $how ( "runKilled", "runStopped" ) {
+    subtest(
+        "$how after each step, the last backup is partial" => sub {
+            my $t = setup();
+            $t->write("$t->{dir}/cut.pl", <<'EOF');
+my $n = 300000;
+while ( $n > 0 && (my $r = sysread(STDIN, my $buf, $n < 65536 ? $n : 65536)) ) {
+    syswrite(STDOUT, $buf);
+    $n -= $r;
+}
+EOF
+            my $rsync = TestBackupPC::which("rsync");
+            $t->write("$t->{dir}/cutrsync", "#!/bin/sh\nexec 3<&0\n$rsync \"\$@\" <&3 | $^X $t->{dir}/cut.pl &\nwait \$!\n", 0755);
+            $t->client("dir1/file" => "partial\n", "big" => join("", map { rand() } 1 .. 60000));
+            $t->config("\$Conf{RsyncClientPath} = '$t->{dir}/cutrsync';\n");
+            $t->dump("-i");
+            $t->config();
+            like($t->read("$t->{dir}/data/pc/h1/backups"), qr/^3\tpartial/m, "partial backup");
+            interrupted($t, $how);
+        }
+    );
+}
+
 subtest(
     "the first backup is killed after each step" => sub {
         my $t = TestBackupPC->new();
