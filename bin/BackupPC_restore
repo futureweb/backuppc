@@ -224,6 +224,14 @@ $stat{hostError} = $stat{lastOutputLine} = undef;
 local(*RH, *WH);
 
 #
+# Make sure that the backup is complete
+#
+if ( defined(my $err = $bpc->BackupReadError($RestoreReq{hostSrc}, $RestoreReq{num})) ) {
+    $stat{hostError} = $err;
+    exit(RestoreCleanup($client));
+}
+
+#
 # Run an optional pre-restore command
 #
 UserCommandRun("RestorePreUserCmd");

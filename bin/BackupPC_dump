@@ -125,6 +125,7 @@ my %Conf   = $bpc->Conf();
 my $NeedPostCmd;
 my $Hosts;
 my $SigName;
+my $FailCleanup = 0;
 my $Abort = 0;
 my $LockFd;
 
@@ -267,6 +268,7 @@ if ( $opts{e} ) {
             exit(1);
         }
     }
+    RenameRecover();
     FinishDelete();
     BackupExpire($client);
     exit(0);
@@ -398,6 +400,11 @@ if ( !$opts{i} && !$opts{f} && $StatusHost{backoffTime} > time ) {
 }
 
 #
+# If the last backup was interrupted at its start, undo that first
+#
+RenameRecover();
+
+#
 # Now see if there are any old backups we should delete
 #
 my $deleteErr = FinishDelete();
@@ -415,7 +422,7 @@ if ( defined($deleteErr) ) {
 ReadBackupsOrExit();
 if (   @Backups
     && ($Backups[-1]{version} ne "" && $Backups[-1]{version} !~ /^[23]\./)
-    && ($Backups[-1]{noFill} || !-d "$Dir/$Backups[-1]{num}") ) {
+    && ($Backups[-1]{noFill} || !BackupDirExists($Backups[-1]{num})) ) {
     my $i;
     if ( $Backups[-1]{noFill} ) {
         printf($LogFd "%sSerious error: last backup %d is not filled!  Need to remove back to last filled backup\n",
@@ -434,7 +441,7 @@ if (   @Backups
     }
     for ( $i = @Backups - 1 ; $i >= 0 ; $i-- ) {
         last if ( $Backups[$i]{version} eq "" || $Backups[$i]{version} =~ /^[23]\./ );
-        last if ( !$Backups[$i]{noFill} && -d "$Dir/$Backups[$i]{num}" );
+        last if ( !$Backups[$i]{noFill} && BackupDirExists($Backups[$i]{num}) );
     }
     $i++;
     while ( $i < @Backups ) {
@@ -626,6 +633,14 @@ my $doDuplicate = 0;
 my $copyXferLOG;
 
 #
+# If the last backup was interrupted, the highest inode number in the list of backups can be too low.  Then the
+# transfer would take its files for new ones, and wouldn't save their previous versions.  Correct it before
+# anything is changed.
+#
+my $EarlyLog = "";
+CheckInterruptedBackup($lastBkupNum) if ( $lastBkupType eq "active" && -d "$Dir/$lastBkupNum" );
+
+#
 # Remember which case, so we can figure out what to clean up on a failed backup.
 #
 my $BackupCase;
@@ -712,10 +727,20 @@ if ( !defined($lastBkupNum) ) {
         do {
             $newBkupNum++;
         } while ( -d "$Dir/$newBkupNum" );
+        #
+        # If we are interrupted, or have to exit, before the list of backups is written below,
+        # the next backup undoes the rename
+        #
+        if ( defined(my $err = $bpc->BackupRenameStart($client, $lastBkupNum, $newBkupNum)) ) {
+            print($LogFd $bpc->timeStamp, "dump failed: $err\n");
+            print("dump failed: $err\n");
+            exit(1);
+        }
         if ( !rename("$Dir/$lastBkupNum", "$Dir/$newBkupNum") ) {
             print($LogFd $bpc->timeStamp, "Can't rename $Dir/$lastBkupNum to $Dir/$newBkupNum\n");
             print("Exiting because rename $Dir/$lastBkupNum to $Dir/$newBkupNum failed\n")
               if ( $opts{v} );
+            $bpc->BackupRenameDone($client, $lastBkupNum, $newBkupNum);
             exit(1);
         }
         $Backups[$lastBkupIdx]{noFill} = 1;
@@ -775,7 +800,7 @@ if ( !defined($XferLOG) ) {
 }
 xferLOGCopyFile(@$copyXferLOG) if ( defined($copyXferLOG) );
 $XferLOG->writeTeeStderr(1)    if ( $opts{v} );
-my $str = "XferLOG file $Dir/XferLOG.$newBkupNum$fileExt created " . $bpc->timeStamp . "\n";
+my $str = "XferLOG file $Dir/XferLOG.$newBkupNum$fileExt created " . $bpc->timeStamp . "\n" . $EarlyLog;
 $XferLOG->write(\$str);
 
 if ( $Conf{XferLogLevel} >= 1 || $opts{v} ) {
@@ -787,16 +812,15 @@ if ( $Conf{XferLogLevel} >= 1 || $opts{v} ) {
 }
 
 #
-# See if this client needs an fsck.
+# See if this client needs an fsck, which is done below
 #
 my $needFsck    = 0;
 my $refCntFiles = BackupPC::DirOps::dirRead($bpc, "$Dir/$newBkupNum/refCnt");
 foreach my $file ( @$refCntFiles ) {
-    next if ( $file !~ /^needFsck/ );
+    next if ( $file->{name} !~ /^needFsck/ );
     $needFsck = 1;
     last;
 }
-RefCountUpdate(1, 0) if ( $needFsck );
 
 #
 # Duplicate the most recent backup, if required
@@ -906,7 +930,40 @@ if ( defined($newBkupNum) && !-d "$Dir/$newBkupNum/refCnt" ) {
 # Save backupInfo and backups
 #
 BackupPC::Storage->backupInfoWrite($Dir, $newBkupNum, $Backups[$newBkupIdx], 1);
-$bpc->BackupInfoWrite($client, @Backups);
+if ( defined(my $err = $bpc->BackupInfoWrite($client, @Backups)) ) {
+    #
+    # the transfer would use the last backup in the list
+    #
+    print($LogFd $bpc->timeStamp, "dump failed: can't write the list of backups: $err\n");
+    print("dump failed: can't write the list of backups: $err\n");
+    exit(1);
+}
+$bpc->BackupRenameDone($client, $lastBkupNum, $newBkupNum) if ( $BackupCase == 4 );
+
+#
+# Do the fsck now, since the list matches the directories again
+#
+if ( $needFsck ) {
+    RefCountUpdate(1, 0);
+    #
+    # If this failed, the request has to stay.  needFsck.dump is removed at the end of this backup.
+    #
+    my $refCntDir = "$Dir/$newBkupNum/refCnt";
+    rename("$refCntDir/needFsck.dump", "$refCntDir/needFsck.previous") if ( -f "$refCntDir/needFsck.dump" );
+    if ( $BackupCase == 4 && open(my $fh, ">", "$Dir/$lastBkupNum/refCnt/needFsck.newDir") ) {
+        #
+        # it's also still needed for the new directory with the differences
+        #
+        close($fh);
+    }
+    #
+    # it updates inodeLast if it is too low
+    #
+    ReadBackups();
+    foreach my $b ( @Backups ) {
+        $inodeLast = $b->{inodeLast} if ( $inodeLast < $b->{inodeLast} );
+    }
+}
 
 my $startTime     = time();
 my $tarErrs       = 0;
@@ -1437,6 +1494,8 @@ sub catch_signal
 {
     my $sigName = shift;
 
+    return if ( $FailCleanup );
+
     #
     # The first time we receive a signal we try to gracefully
     # abort the backup.  This allows us to keep a partial dump
@@ -1530,6 +1589,12 @@ sub catch_signal
     } else {
         $stat{hostError} = "received signal=$sigName";
     }
+    #
+    # As long as the new backup isn't in the list, there is nothing to clean up, and the last one in
+    # the list is a good one.  The next backup undoes the rename.
+    #
+    ReadBackups();
+    exit(1) if ( !defined($newBkupNum) || !@Backups || $Backups[-1]{num} != $newBkupNum );
     BackupFailCleanup();
 }
 
@@ -1543,7 +1608,11 @@ sub CheckForAnyFiles
 
     my $attr = BackupPC::XS::Attrib::new($compress);
     if ( !$attr->read($path, $name) ) {
+        #
+        # we don't know it, so don't remove anything
+        #
         print($LogFd $bpc->timeStamp, "CheckForAnyFiles: can't read attribute file in $path\n");
+        $nFilesTotal++;
         return;
     }
     my $attrAll = $attr->get();
@@ -1561,6 +1630,11 @@ sub BackupFailCleanup
 {
     my $fileExt = $Conf{CompressLevel} > 0 ? ".z" : "";
     my @logRenames;
+
+    #
+    # don't start again after another signal
+    #
+    $FailCleanup = 1;
     ReadBackups();
 
     BackupPC::XS::DirOps::unlockRangeFile($LockFd) if ( defined($LockFd) );
@@ -1583,7 +1657,7 @@ sub BackupFailCleanup
     #
     #  4) V4 backups, less than $Conf{FillCycle} since last filled:
     #                        renumber last backup to #n+1, deltas in #n.
-    #       If prev backup empty, remove it, but don't renumber.
+    #       Cleanup: if #n is empty, remove it, and rename #n+1 back to #n, otherwise mark partial.
     #
     #  5) CompressLevel has toggled on/off.   Very hard to support
     #     efficiently.  We treat this as a brand new (empty) backup
@@ -1634,26 +1708,18 @@ sub BackupFailCleanup
         $XferLOG->write(\"Removing prior partial backup #$lastBkupNum\n");
         BackupRemove($client, $lastBkupIdx, 1);
         $Backups[-1]{type} = "partial" if ( @Backups );
+    } elsif ( $BackupCase == 4 && $nFilesTotal == 0 && $bpc->BackupIsEmpty($checkDir) && RenameUndo() ) {
+        #
+        # Nothing was changed, so the previous backup is the last one again.  Otherwise, its number
+        # would increase with each failed backup.
+        #
+        push(@logRenames, {from => "$Dir/XferLOG.$newBkupNum$fileExt", to => "$Dir/XferLOG.bad$fileExt"});
     } elsif ( $BackupCase == 4 ) {
-        if ( $nFilesTotal == 0 ) {
-            #
-            # Remove the empty backup directory.  The new XferLOG file gets renamed
-            # to bad.
-            #
-            $Backups[$newBkupIdx]         = {%{$Backups[$lastBkupIdx]}};
-            $Backups[$newBkupIdx]{num}    = $newBkupNum;
-            $Backups[$newBkupIdx]{noFill} = 0;
-            $Backups[$newBkupIdx]{keep}   = 0;
-            print($LogFd $bpc->timeStamp, "Removing empty backup #$removeNum\n");
-            $XferLOG->write(\"Removing empty backup #$removeNum\n");
-            BackupRemove($client, $removeIdx, 0);
-            push(@logRenames,
-                {from => "$Dir/XferLOG.$newBkupNum$fileExt",  to => "$Dir/XferLOG.bad$fileExt"},
-                {from => "$Dir/XferLOG.$lastBkupNum$fileExt", to => "$Dir/XferLOG.$newBkupNum$fileExt"});
-        } else {
-            $XferLOG->write(\"Keeping non-empty backup #$removeNum ($checkDir)\n");
-            $Backups[-1]{type} = "partial" if ( @Backups );
-        }
+        #
+        # #$lastBkupNum can contain what was changed, so both have to stay
+        #
+        $XferLOG->write(\"Keeping backup #$removeNum ($checkDir)\n");
+        $Backups[-1]{type} = "partial" if ( @Backups );
     } elsif ( $BackupCase == 1 || $BackupCase == 5 ) {
         if ( $nFilesTotal == 0 ) {
             #
@@ -2115,6 +2181,70 @@ sub ReadBackupsOrExit
 }
 
 #
+# Returns false if the directory of a backup doesn't exist.  If we don't know it, give up, since
+# backups are deleted in this case.
+#
+sub BackupDirExists
+{
+    my($num) = @_;
+
+    return 1 if ( -d "$Dir/$num" );
+    return 0 if ( $!{ENOENT} );
+    my $err = "can't check $Dir/$num: $!";
+    print($LogFd $bpc->timeStamp, "dump failed: $err\n");
+    print("dump failed: $err\n");
+    exit(1);
+}
+
+#
+# If the last backup was interrupted after renaming the one before, rename it back
+#
+sub RenameRecover
+{
+    my($err, $mesg) = $bpc->BackupRenameRecover($client);
+
+    if ( defined($err) ) {
+        print($LogFd $bpc->timeStamp, "dump failed: can't undo an interrupted backup: $err\n");
+        print("dump failed: can't undo an interrupted backup: $err\n");
+        exit(1);
+    }
+    print($LogFd $bpc->timeStamp, "$mesg\n") if ( defined($mesg) );
+}
+
+#
+# Undo the rename of the last backup after a backup without any changes: remove the empty backup
+# #$lastBkupNum, and rename #$newBkupNum back.  Returns false if this isn't possible; then the list
+# isn't changed.
+#
+sub RenameUndo
+{
+    my($last) = grep({ $_->{num} == $lastBkupNum } @Backups);
+    my $err;
+
+    return 0 if ( !$last || $Backups[-1]{num} != $newBkupNum );
+    #
+    # With the previous list, this is the same as if we had been interrupted at the start
+    #
+    my @previous = (grep({ $_->{num} != $newBkupNum && $_ != $last } @Backups), {%$last, noFill => 0});
+    $err = $bpc->BackupRenameStart($client, $lastBkupNum, $newBkupNum);
+    if ( !defined($err) && defined($err = $bpc->BackupInfoWrite($client, @previous)) ) {
+        $bpc->BackupRenameDone($client, $lastBkupNum, $newBkupNum);
+    }
+    if ( defined($err) ) {
+        print($LogFd $bpc->timeStamp, "Can't rename backup $newBkupNum back to $lastBkupNum: $err\n");
+        return 0;
+    }
+    @Backups = @previous;
+    my $mesg = "Removed empty backup; #$lastBkupNum is the last one again";
+    ($err) = $bpc->BackupRenameRecover($client);
+    $mesg = "Can't rename backup $newBkupNum back to $lastBkupNum: $err; will try again at the next backup"
+      if ( defined($err) );
+    print($LogFd $bpc->timeStamp, "$mesg\n");
+    $XferLOG->write(\"$mesg\n");
+    return 1;
+}
+
+#
 # If the deletion of a backup was interrupted, some of its files are only in the backup before, or it
 # is still in the list.  So finish it before anything else is changed.  Returns an error message if
 # the next backup can't be started, or undef.
@@ -2318,7 +2448,7 @@ sub RefCountUpdate
     push(@$args, "-c") if ( $doCheck );
     push(@$args, "-p") if ( $opts{p} );
     print("__bpc_progress_state__ fsck\n") if ( !$opts{p} );
-    $XferLOG->write(\"Running BackupPC_refCountUpdate @$args on $client\n");
+    XferLogWrite("Running BackupPC_refCountUpdate @$args on $client\n");
     $bpc->cmdSystemOrEval(
         ["$BinDir/BackupPC_refCountUpdate", @$args],
         sub {
@@ -2331,13 +2461,63 @@ sub RefCountUpdate
                 delete($pids->{$1});
                 pidHandler(keys(%$pids));
             } else {
-                $XferLOG->write(\$_[0]);
+                XferLogWrite($_[0]);
             }
         }
     );
     $t = time - $t;
-    $XferLOG->write(\"Finished BackupPC_refCountUpdate (running time: $t sec)\n");
+    XferLogWrite("Finished BackupPC_refCountUpdate (running time: $t sec)\n");
     pidHandler();
+}
+
+#
+# Write to the XferLOG file, or remember the message if it isn't open yet
+#
+sub XferLogWrite
+{
+    my($mesg) = @_;
+
+    if ( defined($XferLOG) ) {
+        $XferLOG->write(\$mesg);
+    } else {
+        $EarlyLog .= $mesg;
+    }
+}
+
+#
+# Do an fsck of the last backup, which also corrects inodeLast in the list of backups.  If this isn't possible, we
+# can't start a new backup.
+#
+sub CheckInterruptedBackup
+{
+    my($num) = @_;
+    my $file = "$Dir/$num/refCnt/needFsck.active";
+    my($fh, $err);
+
+    mkdir("$Dir/$num/refCnt", 0770) if ( !-d "$Dir/$num/refCnt" );
+    if ( !(open($fh, ">", $file) && close($fh)) ) {
+        $err = "can't create $file ($!)";
+    } else {
+        RefCountUpdate(1, 0);
+        if ( -f $file ) {
+            #
+            # the request is only removed if everything is correct
+            #
+            print($LogFd $EarlyLog);
+            $err = "can't check the interrupted backup $num";
+        } else {
+            my @list = $bpc->BackupInfoRead($client);
+            $err = $bpc->BackupInfoError();
+            foreach my $b ( @list ) {
+                $inodeLast = $b->{inodeLast} if ( $inodeLast < $b->{inodeLast} );
+                $_->{inodeLast} = $b->{inodeLast} foreach ( grep({ $_->{num} == $b->{num} } @Backups) );
+            }
+        }
+    }
+    return if ( !defined($err) );
+    print($LogFd $bpc->timeStamp, "dump failed: $err\n");
+    print("dump failed: $err\n");
+    exit(1);
 }
 
 #

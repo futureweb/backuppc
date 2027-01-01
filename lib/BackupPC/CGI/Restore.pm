@@ -60,6 +60,8 @@ sub action
     if ( !defined($Hosts->{$host}) ) {
         ErrorExit(eval("qq{$Lang->{Bad_host_name}}"));
     }
+    my $err = $bpc->BackupReadError($host, $num);
+    ErrorExit("${EscHTML($err)}") if ( defined($err) );
     for ( my $i = 0 ; $i < $In{fcbMax} ; $i++ ) {
         next if ( !defined($In{"fcb$i"}) );
         (my $name = $In{"fcb$i"}) =~ s/%([0-9A-F]{2})/chr(hex($1))/eg;

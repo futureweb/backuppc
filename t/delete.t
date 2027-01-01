@@ -601,6 +601,151 @@ subtest(
     }
 );
 
+#
+# If a backup was interrupted, and deleted by the next one, a directory that was created later can be left in the
+# backup before, without its own entry
+#
+foreach my $what ( "nothing", "a file that was created later", "a file" ) {
+    subtest(
+        "the backup before has a directory without attributes, which contains $what" => sub {
+            my $t = TestBackupPC->new();
+            $t->client("dir/file" => "first\n", "other/file" => "first\n");
+            $t->dump("-f");
+            $t->client("dir/file" => "version 1\n");
+            $t->dump("-i");
+            $t->client("dir/file" => "version 2\n", "other/later" => "version 2\n");
+            $t->dump("-i");
+            $t->client("dir/new/file" => "version 3\n");
+            $t->dump("-i");
+
+            my $pc    = "$t->{dir}/data/pc/h1";
+            my($dir)  = glob("$pc/1/f*/fdir");
+            my($from) = glob($what eq "a file" ? "$dir/attrib_*" : "$pc/1/f*/fother/attrib_*");
+            mkdir("$dir/fnew") or die("Can't create $dir/fnew: $!\n");
+            $from =~ s{.*/}{};
+            $t->write("$dir/fnew/$from",            "") if ( $what ne "nothing" );
+            $t->write("$pc/1/refCnt/needFsck.test", "");
+            $t->run("BackupPC_backupDelete", "-m", "-h", "h1", "-n", 2);
+            is($?,                    0,       "exit status");
+            is(join(" ", $t->nums()), "0 1 3", "the backup is deleted");
+            if ( $what eq "a file" ) {
+                is($t->restore(1)->{"dir/new/file"}, "version 1\n", "files are never removed");
+            } else {
+                $t->nightly(3);
+                $t->backupsOk("the other backups are unchanged");
+            }
+        }
+    );
+}
+
+subtest(
+    "hardlinks in a directory with two attrib files" => sub {
+        my $t = TestBackupPC->new();
+        my $c = "$t->{dir}/client";
+        $t->client("outside" => "contents\n", "dir/other" => "first\n");
+        mkdir("$c/dir");
+        link("$c/outside", "$c/dir/inside");
+        $t->dump("-f");
+        my $pc = "$t->{dir}/data/pc/h1";
+        my($file) = glob("$pc/0/f*/fdir/attrib_*");
+        $file =~ s{.*/}{};
+        $t->client("dir/other" => "second\n");
+        $t->dump("-i");
+        #
+        # as if the backup was interrupted before the previous attrib file was removed
+        #
+        my($dir) = glob("$pc/1/f*/fdir");
+        $t->write("$dir/$file", "");
+        utime(1, 1, "$dir/$file");
+        $t->write("$pc/1/refCnt/needFsck.test", "");
+        $t->run("BackupPC_backupDelete", "-m", "-h", "h1", "-n", 1, "-s", $c, "/dir");
+        is($t->restore(1)->{outside}, "contents\n", "the other link still has its contents");
+        $t->client("file" => "new\n");
+        $t->dump("-i");
+        $t->nightly(3);
+        $t->backupsOk("the other backups", 0, 2);
+    }
+);
+
+#
+# Backup 1 isn't filled, and has a directory that doesn't exist in 2, and that is created again in 3.  The
+# information that its new files don't exist in 1 is stored in 2 or 3, although 2 doesn't have the directory.
+#
+sub setupAgain
+{
+    my $t  = TestBackupPC->new();
+    my $rm = sub {
+        my @list = @_; $t->pipe(sub {
+            exec("rm", "-r", map {"$t->{dir}/client/$_"} @list);
+        });
+    };
+
+    $t->client("file" => "first\n");
+    $t->dump("-f");
+    $t->client(map { ("$_/old" => "old\n", "$_/sub/old" => "old\n") } qw(dir dir2));
+    $t->dump("-i");
+    $rm->("dir", "dir2");
+    $t->client("dir2" => "now it is a file\n");
+    $t->dump("-i");
+    $rm->("dir2");
+    $t->client(map { ("$_/sub/new" => "new\n", "$_/keep" => "new\n") } qw(dir dir2));
+    $t->dump("-i");
+    $t->client(map { ("$_/later" => "later\n", "$_/sub/later" => "later\n", "$_/more/later" => "later\n") }
+          qw(dir dir2));
+    $t->dump("-i");
+    $t->save();
+    return $t;
+}
+
+subtest(
+    "a directory that exists again after it was deleted" => sub {
+        my $t = setupAgain();
+        $t->backupsOk("before the deletion");
+        foreach my $num ( 3, 2 ) {
+            $t->run("BackupPC_backupDelete", "-m", "-h", "h1", "-n", $num);
+            $t->backupsOk("$num is deleted");
+        }
+        $t->reset();
+        $t->run("BackupPC_backupDelete", "-m", "-h", "h1", "-n", 3, "-s", "$t->{dir}/client", "/dir/sub", "/dir2/sub");
+        $t->backupsOk("a part of 3 is deleted", 0, 1, 2, 4);
+        $t->run("BackupPC_backupDelete", "-m", "-h", "h1", "-n", 3);
+        $t->backupsOk("the rest is deleted");
+    }
+);
+
+subtest(
+    "the same, interrupted after each step" => sub {
+        interrupted(setupAgain(), 3, "deletion");
+    }
+);
+
+subtest(
+    "a directory that was created later, and whose backups are deleted" => sub {
+        my $t = TestBackupPC->new();
+        $t->client("file" => "first\n");
+        $t->dump("-f");
+        $t->client("file" => "version 1\n", "was-file" => "version 1\n");
+        $t->dump("-i");
+        unlink("$t->{dir}/client/was-file");
+        mkdir("$t->{dir}/client/$_") foreach ( qw(dir was-file) );
+        $t->client("file" => "version 2\n");
+        $t->dump("-i");
+        $t->client("dir/later" => "later\n", "dir/sub/later" => "later\n", "was-file/later" => "later\n");
+        $t->dump("-i");
+        foreach my $num ( 2, 3 ) {
+            $t->run("BackupPC_backupDelete", "-m", "-h", "h1", "-n", $num);
+            $t->backupsOk("$num is deleted");
+        }
+        my @dirs = glob("$t->{dir}/data/pc/h1/1/f*/{fdir,fwas-file}");
+        @dirs = grep { -e $_ } @dirs;
+        is(scalar(@dirs), 0, "nothing of it is left in the last backup");
+        $t->client("dir/new" => "new\n");
+        $t->dump("-i");
+        $t->nightly(3);
+        $t->backupsOk("the next backup");
+    }
+);
+
 subtest(
     "BackupPC 3 backups that depend on each other" => sub {
         plan(skip_all => "root can write to each directory") if ( $> == 0 );

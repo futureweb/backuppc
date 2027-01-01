@@ -156,6 +156,8 @@ sub restoreFile
     ErrorExit($Lang->{Empty_host_name}) if ( $host eq "" );
 
     $dir = "/" if ( $dir eq "" );
+    my $err = $bpc->BackupReadError($host, $num);
+    ErrorExit("${EscHTML($err)}") if ( defined($err) );
     my @Backups = $bpc->BackupInfoRead($host);
     my $view    = BackupPC::View->new($bpc, $host, \@Backups);
     my $a       = $view->fileAttrib($num, $share, $dir);

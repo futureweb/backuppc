@@ -130,6 +130,13 @@ $bpc->ChildInit();
 
 my($idx, $idxMerge);
 
+my($renameErr, $renameMesg) = $bpc->BackupRenameRecover($Host);
+if ( defined($renameErr) ) {
+    print(STDERR "BackupPC_backupDelete: can't undo an interrupted backup: $renameErr\n");
+    exit(1);
+}
+print("BackupPC_backupDelete: $renameMesg\n") if ( defined($renameMesg) );
+
 my @Backups = $bpc->BackupInfoRead($Host);
 if ( defined(my $err = $bpc->BackupInfoError()) ) {
     print(STDERR "BackupPC_backupDelete: $err\n");

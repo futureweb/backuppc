@@ -486,4 +486,27 @@ subtest(
     }
 );
 
+subtest(
+    "the highest inode number can't be stored in the list of backups" => sub {
+        plan(skip_all => "root can write to each directory") if ( $> == 0 );
+        my $t = TestBackupPC->new();
+        $t->client("file" => "first\n");
+        $t->dump("-f");
+        my $pc   = "$t->{dir}/data/pc/h1";
+        my @list = split(/\t/, $t->read("$pc/backups"), -1);
+        my($idx) = grep { $list[$_] =~ /^4\./ } 0 .. $#list;
+        my $last = $list[$idx + 1];
+        $list[$idx + 1] = 1;
+        $t->write("$pc/backups",                join("\t", @list));
+        $t->write("$pc/0/refCnt/needFsck.test", "");
+        chmod(0500, $pc);
+        $t->run("BackupPC_refCountUpdate", "-h", "h1");
+        ok(-f "$pc/0/refCnt/needFsck.test", "the request stays");
+        chmod(0750, $pc);
+        $t->run("BackupPC_refCountUpdate", "-h", "h1");
+        ok(!-f "$pc/0/refCnt/needFsck.test", "it is done later");
+        cmp_ok((split(/\t/, $t->read("$pc/backups")))[$idx + 1], ">=", $last - 2, "inodeLast is corrected");
+    }
+);
+
 done_testing();

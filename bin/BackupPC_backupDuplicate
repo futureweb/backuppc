@@ -112,6 +112,13 @@ $bpc->ChildInit();
 #
 BackupPC::XS::Attrib::backwardCompat(0, 0);
 
+my($renameErr, $renameMesg) = $bpc->BackupRenameRecover($Host);
+if ( defined($renameErr) ) {
+    print(STDERR "BackupPC_backupDuplicate: can't undo an interrupted backup: $renameErr\n");
+    exit(1);
+}
+print("BackupPC_backupDuplicate: $renameMesg\n") if ( defined($renameMesg) );
+
 my @Backups = $bpc->BackupInfoRead($Host);
 
 my($lastIdx, $lastNum, $newIdx, $newNum);

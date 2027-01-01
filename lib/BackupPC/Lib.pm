@@ -39,7 +39,7 @@ package BackupPC::Lib;
 use strict;
 
 use vars qw(%Conf %Lang);
-use Fcntl ':mode';
+use Fcntl qw(:mode :flock);
 use Carp;
 use Socket;
 use Cwd;
@@ -346,6 +346,205 @@ sub BackupDeleteState
     return "";
 }
 
+
+#
+# At the start of most incremental backups, BackupPC_dump renames the last backup, for example from
+# 7 to 8, and creates a new directory 7 for the differences.  Until the list of backups is
+# written, it doesn't match the directories.  If BackupPC_dump is interrupted in between, the
+# next one would use the new and empty directory 7 as the last backup.
+#
+# So the empty file pc/HOST/backupRename.$from.$to is created before.  If it exists, and isn't locked
+# by a running program, BackupRenameRecover() has to be called before something is done with the
+# backups of this host.
+#
+# BackupRenameStart() and BackupRenameDone() return undef, or an error message.
+#
+sub BackupRenameStart
+{
+    my($bpc, $host, $from, $to) = @_;
+    my $file = "$bpc->{TopDir}/pc/$host/backupRename.$from.$to";
+
+    #
+    # if it's called again, don't wait for our own lock
+    #
+    delete($bpc->{RenameFh});
+    open(my $fh, ">", $file) || return "can't create $file: $!";
+    flock($fh, LOCK_EX);
+    $bpc->{RenameFh} = $fh;
+    return;
+}
+
+#
+# To be called after the list of backups is written
+#
+sub BackupRenameDone
+{
+    my($bpc, $host, $from, $to) = @_;
+    my $file = "$bpc->{TopDir}/pc/$host/backupRename.$from.$to";
+
+    my $ok  = unlink($file) || $!{ENOENT};
+    my $err = $!;
+    delete($bpc->{RenameFh});
+    return $ok ? undef : "can't remove $file: $err";
+}
+
+#
+# Returns an error message, and the two numbers of an interrupted rename, if there is one
+#
+sub BackupRenamePending
+{
+    my($bpc, $host) = @_;
+    my $dir = "$bpc->{TopDir}/pc/$host";
+
+    opendir(my $dh, $dir) || return $!{ENOENT} ? () : "can't read $dir: $!";
+    $! = 0;
+    my @names = readdir($dh);
+    return "can't read $dir: $!" if ( $! );
+    foreach my $name ( @names ) {
+        return (undef, $1, $2) if ( $name =~ /^backupRename\.(\d+)\.(\d+)$/ );
+    }
+    return;
+}
+
+#
+# Undo an interrupted rename, if there is one.  Returns an error message, and a message about what
+# was done.  Both are undef if there was nothing to do.  The caller needs the mutex of the host.
+#
+sub BackupRenameRecover
+{
+    my($bpc, $host) = @_;
+    my $dir = "$bpc->{TopDir}/pc/$host";
+
+    my($err, $from, $to) = $bpc->BackupRenamePending($host);
+    return $err if ( defined($err) || !defined($from) );
+    #
+    # BackupPC_refCountUpdate can run without the mutex, so use the same lock.  Then check again.
+    #
+    mkdir("$dir/refCnt", 0770) if ( !-d "$dir/refCnt" );
+    my $lockFd = BackupPC::XS::DirOps::lockRangeFile("$dir/refCnt/LOCK", 0, 1, 1);
+    return "can't lock $dir/refCnt/LOCK" if ( $lockFd < 0 );
+    my($mesg, $fh);
+    ($err, $from, $to) = $bpc->BackupRenamePending($host);
+    if ( !defined($err) && defined($from) ) {
+        if ( !$bpc->{RenameFh}
+            && (!open($fh, "<", "$dir/backupRename.$from.$to") || !flock($fh, LOCK_SH | LOCK_NB)) ) {
+            $err = "a backup of this host is just starting";
+        } else {
+            ($err, $mesg) = $bpc->BackupRenameUndo($host, $from, $to);
+        }
+    }
+    BackupPC::XS::DirOps::unlockRangeFile($lockFd);
+    return ($err, $mesg);
+}
+
+sub BackupRenameUndo
+{
+    my($bpc, $host, $from, $to) = @_;
+    my $dir = "$bpc->{TopDir}/pc/$host";
+
+    my %listed = map({ $_->{num} => $_ } $bpc->BackupInfoRead($host));
+    return $bpc->BackupInfoError() if ( defined($bpc->BackupInfoError()) );
+    #
+    # everything is done if the list was written
+    #
+    return $bpc->BackupRenameDone($host, $from, $to) if ( $listed{$to} );
+
+    my $toExists = lstat("$dir/$to") ? 1 : 0;
+    return "can't check $dir/$to: $!" if ( !$toExists && !$!{ENOENT} );
+    if ( !$listed{$from} ) {
+        return $bpc->BackupRenameDone($host, $from, $to) if ( !$toExists && !lstat("$dir/$from") && $!{ENOENT} );
+        return "backup $from is not in the list of backups of host $host (BackupPC_fixupBackupSummary can rebuild it)";
+    }
+    #
+    # The new directory $from is empty.  rename() doesn't replace it if it isn't.
+    #
+    if ( $toExists ) {
+        my $err = $bpc->BackupRemoveEmpty("$dir/$from");
+        return $err                                      if ( defined($err) );
+        return "can't rename $dir/$to to $dir/$from: $!" if ( !rename("$dir/$to", "$dir/$from") );
+    }
+    BackupPC::Storage->backupInfoWrite($dir, $from, $listed{$from}, 1);
+    my $err = $bpc->BackupRenameDone($host, $from, $to);
+    return $err if ( defined($err) );
+    return (undef, "Renamed backup $to back to $from, since a backup was interrupted");
+}
+
+#
+# Returns true if the directory of a backup only contains its reference counts, and false if there are
+# any files, or if something can't be read.
+#
+sub BackupIsEmpty
+{
+    my($bpc, $dir, $isSubDir) = @_;
+
+    opendir(my $dh, $dir) || return $!{ENOENT} && !$isSubDir;
+    $! = 0;
+    my @names = readdir($dh);
+    return 0 if ( $! );
+    foreach my $name ( @names ) {
+        next     if ( $name eq "."         || $name eq ".." || !$isSubDir && $name =~ /^(refCnt|backupInfo(\.new)?)$/ );
+        return 0 if ( !lstat("$dir/$name") || !-d _         || !$bpc->BackupIsEmpty("$dir/$name", 1) );
+    }
+    return 1;
+}
+
+#
+# Remove the directory of an empty backup.  If there are any files, nothing that matters is
+# removed.  Returns undef, or an error message.
+#
+sub BackupRemoveEmpty
+{
+    my($bpc, $dir, $isSubDir) = @_;
+
+    opendir(my $dh, $dir) || return $!{ENOENT} ? undef : "can't read $dir: $!";
+    return "$dir is not empty" if ( !$isSubDir && !$bpc->BackupIsEmpty($dir) );
+    foreach my $name ( grep({ !/^\.\.?$/ } readdir($dh)) ) {
+        next if ( !$isSubDir && $name =~ /^(refCnt|backupInfo(\.new)?)$/ );
+        my $err = $bpc->BackupRemoveEmpty("$dir/$name", 1);
+        return $err if ( defined($err) );
+    }
+    if ( !$isSubDir ) {
+        if ( opendir(my $dhCnt, "$dir/refCnt") ) {
+            unlink("$dir/refCnt/$_") foreach ( readdir($dhCnt) );
+        }
+        rmdir("$dir/refCnt");
+        unlink("$dir/$_") foreach ( qw(backupInfo backupInfo.new) );
+    }
+    return rmdir($dir) ? undef : "can't remove $dir: $!";
+}
+
+#
+# If BackupPC_dump or BackupPC_backupDelete was interrupted, some files of a backup can be missing until
+# this is repaired.  To be called before something is read from a backup.  Returns undef, or an error
+# message.
+#
+sub BackupReadError
+{
+    my($bpc, $host, $num) = @_;
+    my $name = "backup #$num of host $host";
+
+    my @Backups = $bpc->BackupInfoRead($host);
+    my($backup) = grep({ $_->{num} == $num } @Backups);
+    return $bpc->BackupInfoError() if ( defined($bpc->BackupInfoError()) );
+    return "$name doesn't exist"   if ( !$backup );
+    #
+    # A renamed last backup doesn't matter if there is a filled one before.  BackupPC 3 backups don't depend
+    # on newer ones.
+    #
+    my $last = $Backups[-1]{num};
+    if ( $backup->{version} !~ /^([23]\.|$)/
+        && !grep({ $_->{num} >= $num && $_->{num} < $last && !$_->{noFill} } @Backups) ) {
+        my($err, $from) = $bpc->BackupRenamePending($host);
+        return $err if ( defined($err) );
+        return "a backup of host $host was interrupted at its start; this is repaired by the next backup, or by"
+          . " BackupPC_nightly"
+          if ( defined($from) && $from <= $last );
+    }
+    my $state = $bpc->BackupDeleteState($host, $backup->{num});
+    return "can't check $name: $!"   if ( !defined($state) );
+    return "$name is partly deleted" if ( $state ne "" || !-d "$bpc->{TopDir}/pc/$host/$backup->{num}" );
+    return;
+}
 
 sub RestoreInfoRead
 {

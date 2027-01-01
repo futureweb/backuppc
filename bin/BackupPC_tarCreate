@@ -139,6 +139,10 @@ my $ErrorCnt   = 0;
 my $i;
 
 $Num = $Backups[@Backups + $Num]{num} if ( -@Backups <= $Num && $Num < 0 );
+if ( defined(my $err = $bpc->BackupReadError($Host, $Num)) ) {
+    print(STDERR "$0: $err\n");
+    exit(1);
+}
 for ( $i = 0 ; $i < @Backups ; $i++ ) {
     last if ( $Backups[$i]{num} == $Num );
 }

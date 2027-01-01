@@ -1189,6 +1189,16 @@ sub checkHost
     my($ok, @pending);
 
     return 1 if ( !fileExists($pcDir) && $DirErr == $dirErr );
+    if ( grep(/^backupRename\./, dirNames($pcDir)) && hostLock($host) ) {
+        #
+        # A backup was interrupted at its start.  The counts are correct nevertheless, but
+        # some backups can't be restored until this is repaired.
+        #
+        my($err, $mesg) = $bpc->BackupRenameRecover($host);
+        print("BackupPC_refCountUpdate: host $host: " . (defined($err) ? $err : $mesg) . "\n")
+          if ( defined($err) || defined($mesg) );
+        hostUnlock($host);
+    }
     foreach my $b ( hostBackups($host) ) {
         my $dir = "$pcDir/$b->{num}/refCnt";
         next if ( $b->{version} eq "" || !fileExists($dir) );

@@ -99,6 +99,18 @@ foreach my $host ( @hostList ) {
     print("$host: $err; rebuilding the list from the other files\n") if ( defined($err) );
 
     #
+    # If BackupPC_dump was interrupted at its start, a backup was renamed from $renameFrom to $renameTo, and
+    # this is undone later.  If it's in the list, nothing else has to be repaired.
+    #
+    my(undef, $renameFrom, $renameTo) = $bpc->BackupRenamePending($host);
+    my $renameInfo;
+    if ( defined($renameFrom) && grep({ $_->{num} == $renameFrom || $_->{num} == $renameTo } @Backups) ) {
+        print(  "$host: a backup was interrupted at its start; this is repaired by the next backup, or by the"
+              . " next run of BackupPC_nightly... skipping $host\n");
+        next;
+    }
+
+    #
     # Look through the LOG files to get information about
     # completed backups.  The data from the LOG file is
     # incomplete, but enough to get some useful info.
@@ -135,9 +147,18 @@ foreach my $host ( @hostList ) {
                 print("    $dir/$bkupNum/backupInfo is empty\n");
                 next;
             }
+            if ( defined($renameFrom) && $bkupNum == $renameFrom ) {
+                $renameInfo = {%backupInfo};
+                next;
+            }
             %{$BkupFromInfo->{$backupInfo{num}}} = %backupInfo;
         }
     }
+    #
+    # $renameFrom is a new and empty directory.  Its information is only used if the one in $renameTo isn't
+    # from the time before the rename.
+    #
+    $BkupFromInfo->{$renameFrom} ||= $renameInfo if ( defined($renameInfo) );
 
     #
     # Read through LOG files from oldest to newest
