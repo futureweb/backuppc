@@ -122,10 +122,15 @@ sub start
 
         $t->{filesFrom} = "$conf->{TopDir}/pc/$t->{client}/.rsyncFilesFrom$$";
         if ( open($filesFd, ">", $t->{filesFrom}) ) {
-            syswrite($filesFd, join("\n", @{$t->{fileList}}));
-            close($filesFd);
+            my $list = join("\0", @{$t->{fileList}});
+            my $ok   = print($filesFd $list);
+            $ok = 0 if ( !close($filesFd) );
+            if ( !$ok ) {
+                $t->{_errStr} = "Failed to write file list $t->{filesFrom}: $!";
+                return;
+            }
             $t->{XferLOG}->write(\"Wrote source file list to $t->{filesFrom}: @{$t->{fileList}}\n");
-            $srcList = ["--files-from=$t->{filesFrom}", $srcDir];
+            $srcList = ["--from0", "--files-from=$t->{filesFrom}", $srcDir];
         } else {
             $t->{XferLOG}->write(\"Failed to open/create file list $t->{filesFrom}\n");
             $t->{_errStr} = "Failed to open/create file list $t->{filesFrom}";
@@ -677,7 +682,8 @@ sub run
     }
 
     if ( $t->{type} eq "restore" ) {
-        if ( $t->{xferOK} ) {
+        $t->{xferErrCnt} = $t->{stats}{xferErrs};
+        if ( $t->{xferOK} && !$t->{xferErrCnt} ) {
             return ($t->{fileCnt}, $t->{byteCnt}, 0, undef,);
         } else {
             return ($t->{fileCnt}, $t->{byteCnt}, $t->{stats}{xferErrs}, $t->{lastOutputLine},);

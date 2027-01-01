@@ -233,14 +233,10 @@ foreach my $error ( @{$view->{error}} ) {
 if ( $opts{t} ) {
     print STDERR "Done: $FileCnt files, $ByteCnt bytes, $DirCnt dirs,", " $SpecialCnt specials, $ErrorCnt errors\n";
 }
-if ( $ErrorCnt && !$FileCnt && !$DirCnt ) {
-    #
-    # Got errors, with no files or directories; exit with non-zero
-    # status
-    #
-    exit(1);
-}
-exit(0);
+#
+# a program like BackupPC_archiveHost has to know if something is missing
+#
+exit($ErrorCnt ? 1 : 0);
 
 ###########################################################################
 # Subroutines
@@ -619,11 +615,16 @@ sub TarWriteFile
             $ErrorCnt++;
             return;
         }
-        my $data;
-        while ( $f->read(\$data, $BufSize) > 0 ) {
+        my($data, $ret);
+        while ( ($ret = $f->read(\$data, $BufSize)) > 0 ) {
             $hdr->{linkname} .= $data;
         }
         $f->close;
+        if ( $ret < 0 ) {
+            print(STDERR "Unable to read file $hdr->{fullPath} (for $hdr->{name})\n");
+            $ErrorCnt++;
+            return;
+        }
         #
         # Check @ARGV and the list of hardlinked files we have explicitly
         # dumped to see if we have dumped this file or not
@@ -672,11 +673,16 @@ sub TarWriteFile
             $ErrorCnt++;
             return;
         }
-        my $data;
-        while ( $f->read(\$data, $BufSize) > 0 ) {
+        my($data, $ret);
+        while ( ($ret = $f->read(\$data, $BufSize)) > 0 ) {
             $hdr->{linkname} .= $data;
         }
         $f->close;
+        if ( $ret < 0 ) {
+            print(STDERR "Unable to read file $hdr->{fullPath} (for $hdr->{name})\n");
+            $ErrorCnt++;
+            return;
+        }
         $hdr->{size} = 0;
         TarWriteFileInfo($fh, $hdr);
         $SpecialCnt++;

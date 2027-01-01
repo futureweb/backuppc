@@ -57,6 +57,7 @@ sub run
     @HostList         = $t->{HostList};
     @BackupList       = $t->{BackupList};
     my $i             = 0;
+    my @failed;
     my $tarCreatePath = "$conf->{InstallDir}/bin/BackupPC_tarCreate";
     while ( ${@HostList[0]}[$i] ) {
         #
@@ -90,10 +91,18 @@ sub run
             $t->{pidHandler}
         );
         if ( $? ) {
-            ($t->{_errStr} = $errStr) =~ s/[\n\r]+//;
-            return;
+            #
+            # continue with the other hosts, since a single file that can't be read is an error too
+            #
+            $errStr =~ s/[\n\r]+//;
+            push(@failed, "$cmdargs->{host} ($errStr)");
+            $t->{XferLOG}->write(\"Archive of host $cmdargs->{host} failed\n");
         }
         $i++;
+    }
+    if ( @failed ) {
+        $t->{_errStr} = "failed for " . @failed . " of $i hosts: " . join(", ", @failed);
+        return;
     }
     $t->{XferLOG}->write(\"Completed Archive\n");
     return "Completed Archive";

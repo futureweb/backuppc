@@ -200,8 +200,10 @@ sub archiveWrite
 }
 
 # Create Zip file
-print STDERR "Can't write Zip file\n"
-  unless $zipfh->writeToFileHandle($fh, 0) == Archive::Zip::AZ_OK;
+if ( $zipfh->writeToFileHandle($fh, 0) != Archive::Zip::AZ_OK ) {
+    print(STDERR "Can't write Zip file\n");
+    $ErrorCnt++;
+}
 
 #
 # print out totals if requested
@@ -210,7 +212,7 @@ if ( $opts{t} ) {
     print STDERR "Done: $FileCnt files, $ByteCnt bytes, $DirCnt dirs,",
       " $SpecialCnt specials ignored, $ErrorCnt errors\n";
 }
-exit(0);
+exit($ErrorCnt ? 1 : 0);
 
 ###########################################################################
 # Subroutines
@@ -246,7 +248,7 @@ sub ZipWriteFile
         && substr($tarPath, 0, length($PathRemove)) eq $PathRemove ) {
         substr($tarPath, 0, length($PathRemove)) = $PathAdd;
     }
-    $tarPath = $1 if ( $tarPath =~ m{^\.?/+(.*)} );
+    $tarPath = $1 if ( $tarPath =~ m{^\.?/+(.*)}s );
     $tarPath =~ s{//+}{/}g;
     $hdr->{name} = $tarPath;
     return if ( $tarPath eq "." || $tarPath eq "./" || $tarPath eq "" );
@@ -268,6 +270,11 @@ sub ZipWriteFile
         from_to($hdr->{name}, "utf8", $Charset) if ( $Charset ne "" );
         $zipmember =
           BackupPC::Zip::FileMember->newFromFileNamed($hdr->{fullPath}, $hdr->{name}, $hdr->{size}, $hdr->{compress});
+        if ( !$zipmember ) {
+            print(STDERR "Unable to open file $hdr->{fullPath} (for $hdr->{name})\n");
+            $ErrorCnt++;
+            return;
+        }
         $FileCnt++;
         $ByteCnt += $hdr->{size};
     } elsif ( $hdr->{type} == BPC_FTYPE_HARDLINK ) {
@@ -283,11 +290,16 @@ sub ZipWriteFile
             $ErrorCnt++;
             return;
         }
-        my $data;
-        while ( $f->read(\$data, $BufSize) > 0 ) {
+        my($data, $ret);
+        while ( ($ret = $f->read(\$data, $BufSize)) > 0 ) {
             $hdr->{linkname} .= $data;
         }
         $f->close;
+        if ( $ret < 0 ) {
+            print(STDERR "Unable to read file $hdr->{fullPath} (for $hdr->{name})\n");
+            $ErrorCnt++;
+            return;
+        }
         #
         # Dump the original file.  Just call the top-level
         # routine, so that we save the hassle of dealing with
