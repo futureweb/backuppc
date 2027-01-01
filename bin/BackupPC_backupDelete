@@ -131,6 +131,10 @@ $bpc->ChildInit();
 my($idx, $idxMerge);
 
 my @Backups = $bpc->BackupInfoRead($Host);
+if ( defined(my $err = $bpc->BackupInfoError()) ) {
+    print(STDERR "BackupPC_backupDelete: $err\n");
+    exit(1);
+}
 
 for ( my $i = 0 ; $i < @Backups ; $i++ ) {
     $idx      = $i if ( $opts{n} == $Backups[$i]{num} );
@@ -196,14 +200,26 @@ if ( $opts{L} ) {
             }
         }
         close($delFd);
-        exit(0);
+        exit($? ? 1 : 0);
     }
 } else {
     print("__bpc_pidStart__ $$\n") if ( !$opts{p} );
 }
 
 my($MergeCompress, $MergeDir, $MergeFilled);
-my($AttrDel, $DeltaDel, $AttrMerge, $DeltaMerge);
+my($AttrDel, $DeltaDel, $AttrMerge, $DeltaMerge, $MergeNeedsFsck, $DelNeedsFsck);
+my $DelChanged      = 0;    # set after the first change of the deleted backup
+my $MergeInodes     = {};
+my $MergeInodeFiles = {};
+
+#
+# Decide this once, since noFill of the merge backup is updated below
+#
+my $needsMerge =
+     defined($idxMerge)
+  && $Backups[$idx]{version} >= 4
+  && $Backups[$idxMerge]{version} >= 4
+  && $Backups[$idxMerge]{noFill};
 my $HostDir     = "$TopDir/pc/$Host";
 my $DelCompress = $Backups[$idx]{compress};
 my $DelTopDir   = "$HostDir/$Backups[$idx]{num}";
@@ -212,8 +228,44 @@ my $ShareName   = $opts{s};
 # Without any directories, the option -s refers to the whole share.  An undefined path
 # would refer to the whole backup.
 #
-my $DelPaths = @ARGV ? [map { m{^/} ? $_ : "/$_" } @ARGV] : [defined($ShareName) ? "/" : undef];
-my $ShareNameM  = $bpc->fileNameEltMangle($ShareName);
+my $DelPaths   = @ARGV ? [map { m{^/} ? $_ : "/$_" } @ARGV] : [defined($ShareName) ? "/" : undef];
+my $ShareNameM = $bpc->fileNameEltMangle($ShareName);
+
+if ( $needsMerge && !$Backups[$idx]{compress} != !$Backups[$idxMerge]{compress} ) {
+    deleteFail("backups #$Backups[$idx]{num} and #$Backups[$idxMerge]{num} have different compression - cannot merge");
+}
+
+#
+# If the deletion of a whole backup is interrupted, BackupPC_dump finishes it before the next
+# backup.  Once everything is merged, only the rest of the backup has to be removed, and
+# nothing can be merged into it anymore.
+#
+my $state = $bpc->BackupDeleteState($Host, $Backups[$idx]{num});
+deleteFail("can't check $DelTopDir ($!)") if ( !defined($state) );
+my $merged = $state eq "merged";
+if ( $merged && defined($ShareName) ) {
+    deleteFail("the deletion of backup #$Backups[$idx]{num} was interrupted; delete the whole backup");
+}
+if ( $needsMerge ) {
+    my $mergeState = $bpc->BackupDeleteState($Host, $Backups[$idxMerge]{num});
+    deleteFail("the deletion of backup #$Backups[$idxMerge]{num} was interrupted; it has to be deleted before")
+      if ( !defined($mergeState) || $mergeState eq "merged" );
+}
+if ( !defined($ShareName) && $state eq "" ) {
+    createFile("$DelTopDir/backupDelete.forced")  if ( $Backups[$idx]{keep} );
+    createFile("$DelTopDir/backupDelete.keepLog") if ( $opts{l} );
+    if ( !createFile("$DelTopDir/backupDelete.started") && !$!{ENOENT} ) {
+        #
+        # Without this file, the next backup could be based on the rest of the last one.  But if the disk
+        # is full, older backups that are just removed are the only way out.
+        #
+        my $full = $!{ENOSPC} || $!{EDQUOT};
+        deleteFail("can't create $DelTopDir/backupDelete.started ($!)")
+          if ( !$full || $needsMerge || !grep({ $_->{num} > $Backups[$idx]{num} } @Backups) );
+    }
+}
+my $wasPending = $state ne "";
+my $removed;
 
 if ( $Backups[$idx]{version} < 4 ) {
     if ( defined($ShareName) ) {
@@ -237,7 +289,8 @@ if ( $Backups[$idx]{version} < 4 ) {
         #
         # no reference counting for pre V4 - just remove the tree(s)
         #
-        BackupPC::DirOps::RmTreeQuiet($bpc, $DelTopDir, -2, undef, undef, \&progressUpdate);
+        $DelCompress = -2;
+        $removed     = removeTree("");
     }
 } else {
     if ( defined($ShareName) ) {
@@ -253,9 +306,10 @@ if ( $Backups[$idx]{version} < 4 ) {
         # make sure an fsck is run next time.
         #
         mkdir("$DelTopDir/refCnt", 0770) if ( !-d "$DelTopDir/refCnt" );
+        $DelNeedsFsck = needsFsck($DelTopDir);
         my $needFsckFH;
         if ( !(open($needFsckFH, ">", "$DelTopDir/refCnt/needFsck.del") && close($needFsckFH)) ) {
-            logMsg("BackupPC_backupDelete: can't create $DelTopDir/refCnt/needFsck.del ($?)\n");
+            deleteFail("can't create $DelTopDir/refCnt/needFsck.del ($!)");
         }
     } else {
         $AttrDel = BackupPC::XS::AttribCache::new($Host, $Backups[$idx]{num}, "", $Backups[$idx]{compress});
@@ -272,7 +326,14 @@ if ( $Backups[$idx]{version} < 4 ) {
             $delPathM    =~ s{//+}{/};
         }
         logMsg("BackupPC_backupDelete: removing #$Backups[$idx]{num}$fullDelPath\n") if ( $LogLevel >= 1 );
-        if ( !defined($idxMerge) || $Backups[$idxMerge]{version} < 4 || !$Backups[$idxMerge]{noFill} ) {
+        $Backups[$idxMerge]{noFill} = $Backups[$idx]{noFill} if ( $needsMerge && $merged );
+        my $mergeMissing = $needsMerge && !$merged && defined($delPath) && !mergeHasPath($delPath);
+        if ( $mergeMissing ) {
+            mergeInit();
+            mergeDeleted("$DelTopDir$delPathM", "$MergeDir$delPathM");
+            mergeFatal("can't write reference counts to $MergeDir") if ( $DeltaMerge->flush() );
+        }
+        if ( !$needsMerge || $merged || $mergeMissing ) {
             #
             # Either this is oldest backup or prior is non-V4 or prior
             # is filled.  There is no need to merge into the prior backup,
@@ -282,13 +343,15 @@ if ( $Backups[$idx]{version} < 4 ) {
                 print("__bpc_progress_state__ delete #$Backups[$idx]{num}$fullDelPath\n");
             }
             logMsg("BackupPC_backupDelete: No prior backup for merge\n") if ( $LogLevel >= 1 );
-            BackupPC::DirOps::RmTreeQuiet($bpc, "$DelTopDir$delPathM", $DelCompress, $DeltaDel, $AttrDel,
-                \&progressUpdate);
+            $removed = removeTree($delPathM);
             if ( defined($delPath) ) {
-                my $ret = $AttrDel->delete($delPath);
-                logMsg("AttrDel($delPath) returns $ret\n") if ( $LogLevel >= 5 );
+                deleteParentEntry($delPath) if ( $removed );
                 $AttrDel->flush(1);
                 $bpc->flushXSLibMesgs();
+            }
+            if ( $DeltaDel && $DeltaDel->flush() ) {
+                logMsg("BackupPC_backupDelete: can't write reference counts to $DelTopDir\n");
+                $Errors++;
             }
         } else {
             if ( !$opts{p} ) {
@@ -300,64 +363,46 @@ if ( $Backups[$idx]{version} < 4 ) {
               if ( $LogLevel >= 1 );
             $Backups[$idxMerge]{noFill} = $Backups[$idx]{noFill};
 
-            if (   ($Backups[$idx]{compress} == 0 && $Backups[$idxMerge]{compress} != 0)
-                || ($Backups[$idx]{compress} != 0 && $Backups[$idxMerge]{compress} == 0) ) {
-                printf(STDERR "BackupPC_backupDelete: backups #%d and #%d have different compression - cannot merge\n",
-                    $Backups[$idx]{num},
-                    $Backups[$idxMerge]{num}
-                );
-                print("__bpc_pidEnd__ $$\n") if ( !$opts{p} );
-                exit(1);
-            }
-            $MergeCompress = $Backups[$idxMerge]{compress};
-            $MergeDir      = "$HostDir/$Backups[$idxMerge]{num}";
-            $MergeFilled   = !$Backups[$idxMerge]{noFill};
-            #
-            # Create a needFsck file, so if we are killed and can't recover, we can
-            # make sure an fsck is run next time.
-            #
-            mkdir("$MergeDir/refCnt", 0770) if ( !-d "$MergeDir/refCnt" );
-            my $needFsckFH;
-            if ( !(open($needFsckFH, ">", "$MergeDir/refCnt/needFsck.del") && close($needFsckFH)) ) {
-                logMsg("BackupPC_backupDelete: can't create $MergeDir/refCnt/needFsck.del ($?)\n");
-            }
-
+            mergeInit();
             if ( !chdir($DelTopDir) ) {
-                print(STDERR "BackupPC_backupDelete: cannot chdir to $DelTopDir\n");
-                print("__bpc_pidEnd__ $$\n") if ( !$opts{p} );
-                exit(1);
+                mergeFatal("cannot chdir to $DelTopDir ($!)");
             }
-            $AttrMerge = BackupPC::XS::AttribCache::new($Host, $Backups[$idxMerge]{num},
-                $ShareName, $Backups[$idxMerge]{compress});
-            $DeltaMerge = BackupPC::XS::DeltaRefCnt::new($MergeDir);
-            $AttrMerge->setDeltaInfo($DeltaMerge);
 
+            if ( !defined($ShareName) && !$MergeFilled && !-e "$DelTopDir/backupDelete.inodes" ) {
+                copyAllInodes();
+                #
+                # this can't be done again after the names of the hardlinks are removed
+                #
+                mergeFatal("can't create $DelTopDir/backupDelete.inodes ($!)")
+                  if ( !createFile("$DelTopDir/backupDelete.inodes") );
+            }
             my $dir = defined($delPath) ? ".$delPathM" : ".";
             mergeDir(".", $dir);
-            BackupPC::DirOps::find($bpc, {wanted => \&mergeDir}, $dir, 1);
+            findAll(\&mergeDir, $dir);
 
+            #
+            # Write everything to the merge backup before the originals are removed
+            #
+            mergeParentEntry($delPath) if ( defined($delPath) );
+            flushMergeInodes();
+            mergeFatal("can't write reference counts to $MergeDir") if ( $DeltaMerge->flush() );
             $AttrDel->flush(1);
             $bpc->flushXSLibMesgs();
+            mergeFatal("can't create $DelTopDir/backupDelete.merged ($!)")
+              if ( !defined($ShareName) && !createFile("$DelTopDir/backupDelete.merged") );
 
             #
             # Now delete the Del backup tree
             #
             logMsg("removing remaining directory tree $DelTopDir$delPathM\n") if ( $LogLevel >= 5 );
-            BackupPC::DirOps::RmTreeQuiet($bpc, "$DelTopDir$delPathM", $DelCompress, $DeltaDel, $AttrDel,
-                \&progressUpdate);
-            if ( defined($delPath) ) {
-                if ( defined(my $attr = $AttrDel->get($delPath)) && !defined($AttrMerge->get($delPath)) ) {
-                    $AttrMerge->set($delPath, $attr);
-                }
-                my $ret = $AttrDel->delete($delPath);
-                logMsg("AttrDel($delPath) returns $ret\n") if ( $LogLevel >= 5 );
-            }
+            $removed = removeTree($delPathM);
+            deleteParentEntry($delPath) if ( defined($delPath) && $removed );
 
             $AttrDel->flush(1);
-            $DeltaDel->flush() if ( $DeltaDel );
-            $bpc->flushXSLibMesgs();
-            $AttrMerge->flush(1);
-            $DeltaMerge->flush();
+            if ( $DeltaDel && $DeltaDel->flush() ) {
+                logMsg("BackupPC_backupDelete: can't write reference counts to $DelTopDir\n");
+                $Errors++;
+            }
             $bpc->flushXSLibMesgs();
         }
     }
@@ -367,7 +412,14 @@ if ( $Backups[$idx]{version} < 4 ) {
     #
     $doRefCountUpdate = 1;
 }
-if ( !defined($ShareName) ) {
+if ( !defined($ShareName) && !$removed ) {
+    #
+    # Something couldn't be removed, for example because of its permissions.  Keep the backup
+    # in the list, so that the deletion can be repeated.
+    #
+    logMsg("BackupPC_backupDelete: backup #$Backups[$idx]{num} remains in the list\n");
+    $Errors++;
+} elsif ( !defined($ShareName) ) {
     if ( !$opts{l} ) {
         unlink("$HostDir/SmbLOG.$Backups[$idx]{num}")
           if ( -f "$HostDir/SmbLOG.$Backups[$idx]{num}" );
@@ -379,13 +431,22 @@ if ( !defined($ShareName) ) {
           if ( -f "$HostDir/XferLOG.$Backups[$idx]{num}.z" );
     }
     splice(@Backups, $idx, 1);
-    $bpc->BackupInfoWrite($Host, @Backups);
+    if ( defined(my $err = $bpc->BackupInfoWrite($Host, @Backups)) ) {
+        logMsg("BackupPC_backupDelete: can't write the list of backups: $err\n");
+        $Errors++;
+    } else {
+        BackupPC::DirOps::RmTreeQuiet($bpc, $DelTopDir, -2);
+    }
 }
 
+#
+# If there was an fsck request before, an earlier deletion was interrupted, and its changes
+# of the reference counts are lost
+#
 unlink("$MergeDir/refCnt/needFsck.del")
-  if ( $Errors == 0 && $Conf{RefCntFsck} == 0 && -f "$MergeDir/refCnt/needFsck.del" );
+  if ( $Errors == 0 && $Conf{RefCntFsck} == 0 && !$MergeNeedsFsck && -f "$MergeDir/refCnt/needFsck.del" );
 unlink("$DelTopDir/refCnt/needFsck.del")
-  if ( $Errors == 0 && $Conf{RefCntFsck} == 0 && -f "$DelTopDir/refCnt/needFsck.del" );
+  if ( $Errors == 0 && $Conf{RefCntFsck} == 0 && !$DelNeedsFsck && -f "$DelTopDir/refCnt/needFsck.del" );
 
 if ( $doRefCountUpdate || $opts{r} ) {
     $Errors++ if ( system("$BinDir/BackupPC_refCountUpdate", "-h", $Host, "-o", 0, $opts{p} ? ("-p") : ()) != 0 );
@@ -396,6 +457,428 @@ logMsg("BackupPC_backupDelete: got $Errors errors\n") if ( $Errors > 0 || $LogLe
 print("__bpc_pidEnd__ $$\n") if ( !$opts{p} );
 exit($Errors ? 1 : 0);
 
+#
+# Prepare the changes of the merge backup
+#
+sub mergeInit
+{
+    $MergeCompress = $Backups[$idxMerge]{compress};
+    $MergeDir      = "$HostDir/$Backups[$idxMerge]{num}";
+    $MergeFilled   = !$Backups[$idxMerge]{noFill};
+    #
+    # if its deletion was interrupted too, its inodes have to be copied again later
+    #
+    unlink("$MergeDir/backupDelete.inodes");
+    #
+    # Create a needFsck file, so if we are killed and can't recover, we can
+    # make sure an fsck is run next time.
+    #
+    mkdir("$MergeDir/refCnt", 0770)        if ( !-d "$MergeDir/refCnt" );
+    $MergeNeedsFsck = needsFsck($MergeDir) if ( !defined($MergeNeedsFsck) );
+    my $needFsckFH;
+    if ( !(open($needFsckFH, ">", "$MergeDir/refCnt/needFsck.del") && close($needFsckFH)) ) {
+        mergeFatal("can't create $MergeDir/refCnt/needFsck.del ($!)");
+    }
+
+    $AttrMerge =
+      BackupPC::XS::AttribCache::new($Host, $Backups[$idxMerge]{num}, $ShareName, $Backups[$idxMerge]{compress});
+    $DeltaMerge = BackupPC::XS::DeltaRefCnt::new($MergeDir);
+    $AttrMerge->setDeltaInfo($DeltaMerge);
+}
+
+#
+# If the merge backup isn't filled, some of its hardlinks are only stored in newer backups,
+# but with the inode of the deleted one.  So copy the inodes that have more links than the ones
+# in the deleted backup, which are merged below.
+#
+sub copyAllInodes
+{
+    my $links = {};
+
+    return if ( !dirList("$DelTopDir/inode") );
+    findAll(
+        sub {
+            my($name, $path) = @_;
+            return if ( $name !~ /^attrib/ || $path =~ m{^\Q$DelTopDir\E/inode/} );
+            $path =~ s{/[^/]*$}{};
+            my $attr = BackupPC::XS::Attrib::new($DelCompress);
+            mergeFatal("can't read attribute file in $path") if ( !$attr->read($path, $name) );
+            my $idx = 0;
+            my $a;
+            while ( 1 ) {
+                ($a, $idx) = $attr->iterate($idx);
+                last if ( !defined($a) );
+                $links->{$a->{inode}}++ if ( $a->{nlinks} > 0 );
+            }
+        },
+        $DelTopDir
+    );
+    findAll(
+        sub {
+            my($name, $path) = @_;
+            return if ( $name !~ /^attrib/ );
+            $path =~ s{/[^/]*$}{};
+            my $attr = BackupPC::XS::Attrib::new($DelCompress);
+            mergeFatal("can't read inodes in $path") if ( !$attr->read($path, $name) );
+            my $idx = 0;
+            my $a;
+            while ( 1 ) {
+                ($a, $idx) = $attr->iterate($idx);
+                last if ( !defined($a) );
+                #
+                # the name is the inode number in hex, least-significant byte first
+                #
+                my $inode = hex(join("", reverse($a->{name} =~ /(..)/g)));
+                next if ( $links->{$inode} >= $a->{nlinks} || mergeInodeGet($inode) );
+                $AttrMerge->setInode($inode, $a);
+                $MergeInodes->{$inode} = 1;
+                $DeltaMerge->update($a->{compress}, $a->{digest}, 1) if ( length($a->{digest}) );
+            }
+        },
+        "$DelTopDir/inode"
+    );
+    flushMergeInodes();
+}
+
+#
+# After a directory was moved to the merge backup, its hardlinks no longer belong to the remaining
+# part of the deleted one.  If this is interrupted, the link counts there are too high, which is
+# harmless.
+#
+sub uncountInodes
+{
+    my($name, $path) = @_;
+
+    return if ( $name !~ /^attrib/ );
+    $path =~ s{/[^/]*$}{};
+    my $isOld = BackupPC::DirOps::oldAttribFiles($path, map({ $_->{name} } @{dirList($path) || []}))->{$name};
+    my $attr  = BackupPC::XS::Attrib::new($MergeCompress);
+    if ( !$attr->read($path, $name) ) {
+        #
+        # the counts of the deleted backup are too high now, which is corrected by an fsck
+        #
+        logMsg("BackupPC_backupDelete: can't read attributes in $path\n");
+        $Errors++;
+        return;
+    }
+    $DeltaDel->update($DelCompress, $attr->digest(), -1) if ( length($attr->digest()) );
+    my $idx = 0;
+    my $a;
+    while ( 1 ) {
+        ($a, $idx) = $attr->iterate($idx);
+        last if ( !defined($a) );
+        $DeltaDel->update($a->{compress}, $a->{digest}, -1) if ( length($a->{digest}) );
+        uncountInode($a->{inode})                           if ( $a->{nlinks} > 0 && !$isOld );
+    }
+}
+
+sub uncountInode
+{
+    my($inode) = @_;
+    my $aInode = $AttrDel->getInode($inode);
+
+    return if ( !$aInode );
+    $aInode->{nlinks}--;
+    if ( $aInode->{nlinks} <= 0 ) {
+        $DeltaDel->update($DelCompress, $aInode->{digest}, -1) if ( length($aInode->{digest}) );
+        $AttrDel->deleteInode($inode);
+    } else {
+        $AttrDel->setInode($inode, $aInode);
+    }
+}
+
+#
+# Get an inode of the merge backup.  The cache doesn't tell whether an inode doesn't exist, or its
+# file can't be read, so check each file first.
+#
+sub mergeInodeGet
+{
+    my($inode) = @_;
+    my $dir    = sprintf("%s/inode/%02x", $MergeDir, ($inode >> 17) & 0x7f);
+    my $file   = sprintf("attrib%02x", ($inode >> 10) & 0x7f);
+
+    if ( !$MergeInodeFiles->{"$dir/$file"} ) {
+        readAttribs($dir, $MergeCompress, $file) if ( dirList($dir) );
+        $MergeInodeFiles->{"$dir/$file"} = 1;
+    }
+    return $AttrMerge->getInode($inode);
+}
+
+#
+# The names in a directory as a list of {name, isDir}, or undef if it doesn't exist.  Everything else is an
+# error, in contrast to BackupPC::DirOps::dirRead(), since files would be lost if they aren't seen.
+#
+sub dirList
+{
+    my($dir) = @_;
+    my $dh;
+
+    if ( !opendir($dh, $dir) ) {
+        return if ( $!{ENOENT} );
+        mergeFatal("can't read $dir ($!)");
+    }
+    $! = 0;
+    my @names = readdir($dh);
+    mergeFatal("can't read $dir ($!)") if ( $! );
+    closedir($dh);
+    my @list;
+    foreach my $name ( @names ) {
+        next if ( $name eq "." || $name eq ".." );
+        if ( my @s = lstat("$dir/$name") ) {
+            push(@list, {name => $name, isDir => -d _ ? 1 : 0, inode => $s[1]});
+        } elsif ( !$!{ENOENT} ) {
+            mergeFatal("can't check $dir/$name ($!)");
+        }
+    }
+    return [sort({ $a->{inode} <=> $b->{inode} } @list)];
+}
+
+#
+# Call a function for everything below a directory, with the name and the path
+#
+sub findAll
+{
+    my($wanted, $dir) = @_;
+
+    foreach my $f ( @{dirList($dir) || []} ) {
+        #
+        # the reference counts of the deleted backup don't matter
+        #
+        next if ( $f->{name} eq "refCnt" && ($dir eq "." || $dir eq $DelTopDir) );
+        $wanted->($f->{name}, "$dir/$f->{name}");
+        findAll($wanted, "$dir/$f->{name}") if ( $f->{isDir} );
+    }
+}
+
+#
+# Read the attributes of a directory.  Errors are fatal, since files would be lost.
+#
+sub readAttribs
+{
+    my($dir, $compress, $name) = @_;
+    my $attr = BackupPC::XS::Attrib::new($compress);
+    $name ||= "attrib";
+
+    mergeFatal("can't read attributes in $dir") if ( !$attr->read($dir, $name) );
+    #
+    # read() returns an empty list if it can't read the directory
+    #
+    mergeFatal("can't read attributes in $dir")
+      if ( !length($attr->digest()) && grep({ $_->{name} =~ /^\Q$name\E_[\da-f]{32}/ } @{dirList($dir) || []}) );
+    return $attr;
+}
+
+#
+# Returns true if something doesn't exist, and false if we don't know it
+#
+sub pathMissing
+{
+    my($path) = @_;
+    return !lstat($path) && $!{ENOENT} ? 1 : 0;
+}
+
+sub createFile
+{
+    my($file) = @_;
+    my $fd;
+    return open($fd, ">", $file) && close($fd);
+}
+
+#
+# Remove a directory of the deleted backup, or everything except for backupDelete.* of the whole backup.
+# Returns false if something is left.
+#
+sub removeTree
+{
+    my($path) = @_;
+    my $dir = "$DelTopDir$path";
+
+    $DelChanged = 1;
+    if ( $path ne "" ) {
+        BackupPC::DirOps::RmTreeQuiet($bpc, $dir, $DelCompress, $DeltaDel, $AttrDel, \&progressUpdate);
+        return 1 if ( pathMissing($dir) );
+        $Errors++;
+    } else {
+        #
+        # Remove the reference counts at last.  If something else can't be removed, they are still correct for
+        # the remaining files.
+        #
+        foreach my $pattern ( qr/^(refCnt$|backupDelete\.)/, qr/^backupDelete\./ ) {
+            foreach my $f ( grep({ $_->{name} !~ $pattern } @{dirList($dir) || []}) ) {
+                BackupPC::DirOps::RmTreeQuiet($bpc, "$dir/$f->{name}", $DelCompress, $DeltaDel, $AttrDel,
+                    \&progressUpdate);
+            }
+            last if ( grep({ $_->{name} !~ $pattern } @{dirList($dir) || []}) );
+        }
+        #
+        # the backup doesn't contain anything if just the reference counts are left
+        #
+        return 1 if ( !grep({ $_->{name} !~ /^(refCnt$|backupDelete\.)/ } @{dirList($dir) || []}) );
+    }
+    logMsg("BackupPC_backupDelete: can't remove $dir\n");
+    return 0;
+}
+
+#
+# Exit before anything is changed
+#
+sub deleteFail
+{
+    my($mesg) = @_;
+
+    logMsg("BackupPC_backupDelete: $mesg\n");
+    print("__bpc_pidEnd__ $$\n") if ( !$opts{p} );
+    exit(1);
+}
+
+#
+# The parent directory and the name of a path below the share, as [directory relative to the
+# backup, unmangled name]
+#
+sub parentDir
+{
+    my($path) = @_;
+
+    $path =~ s{//+}{/}g;
+    $path =~ s{/$}{};
+    return ("", $ShareName) if ( $path eq "" );
+    my($parent, $name) = $path =~ m{^(.*)/([^/]*)$}s;
+    return ("/$ShareNameM" . ($parent eq "" ? "" : $bpc->fileNameMangle($parent)), $name);
+}
+
+#
+# Returns false if the merge backup doesn't have a directory, because it, or one of its parents,
+# was created later.
+#
+sub mergeHasPath
+{
+    my($path) = @_;
+    my $dir = "$HostDir/$Backups[$idxMerge]{num}";
+
+    while ( 1 ) {
+        my($parent, $name) = parentDir($path);
+        if ( dirList("$dir$parent") ) {
+            my $a = readAttribs("$dir$parent", $Backups[$idxMerge]{compress})->get($name);
+            return 0 if ( $a && $a->{type} != BPC_FTYPE_DIR );
+        }
+        $path =~ s{/+$}{};
+        return 1 if ( $path eq "" );
+        $path =~ s{/[^/]*$}{}s;
+    }
+}
+
+#
+# Returns false if a directory of the merge backup contains nothing but the information that files were created later
+#
+sub mergeHasFiles
+{
+    my($dir) = @_;
+    my $found = 0;
+
+    findAll(
+        sub {
+            my($name, $path) = @_;
+            return if ( $found || $path !~ m{(.*)/(attrib[^/]*)$} );
+            my $all = readAttribs($1, $MergeCompress, $2)->get();
+            $found = 1 if ( grep({ $_->{type} != BPC_FTYPE_DELETED } values(%{$all || {}})) );
+        },
+        $dir
+    );
+    return $found;
+}
+
+#
+# The merge backup doesn't have a directory that exists in the deleted backup, but older backups can have a directory
+# with this name.  They still need the information which of the newer files were created after the deleted backup.
+#
+sub mergeDeleted
+{
+    my($delDir, $mergeDir) = @_;
+    my $delList = dirList($delDir);
+
+    return if ( !$delList || $MergeFilled );
+    my $all = readAttribs($delDir, $DelCompress)->get() || {};
+    if ( my @names = grep({ $all->{$_}{type} == BPC_FTYPE_DELETED } keys(%$all)) ) {
+        my $exists   = dirList($mergeDir) ? 1                           : 0;
+        my $attr     = $exists ? readAttribs($mergeDir, $MergeCompress) : BackupPC::XS::Attrib::new($MergeCompress);
+        my $mergeAll = $attr->get() || {};
+        if ( @names = grep({ !$mergeAll->{$_} } @names) ) {
+            if ( !$exists ) {
+                eval { mkpath($mergeDir, 0, 0777) };
+                mergeFatal("can't create $mergeDir ($@)") if ( $@ );
+            }
+            $attr->set($_, $all->{$_}) foreach ( @names );
+            attribWrite($attr, $mergeDir, "attrib", $DeltaMerge);
+        }
+    }
+    foreach my $e ( grep({ $_->{isDir} } @$delList) ) {
+        mergeDeleted("$delDir/$e->{name}", "$mergeDir/$e->{name}");
+    }
+}
+
+#
+# Add a directory that was merged, or a file, to its parent directory in the merge backup, unless
+# it's already there
+#
+sub mergeParentEntry
+{
+    my($path) = @_;
+    my($parent, $name) = parentDir($path);
+
+    return if ( !dirList("$DelTopDir$parent") );
+    my $a = readAttribs("$DelTopDir$parent", $DelCompress)->get($name);
+    return if ( !$a );
+
+    my $attr = BackupPC::XS::Attrib::new($MergeCompress);
+    if ( dirList("$MergeDir$parent") ) {
+        $attr = readAttribs("$MergeDir$parent", $MergeCompress);
+    } else {
+        eval { mkpath("$MergeDir$parent", 0, 0777) };
+    }
+    return if ( $attr->get($name) );
+    $attr->set($name, $a);
+    $DeltaMerge->update($a->{compress}, $a->{digest}, 1) if ( length($a->{digest}) );
+    copyInode($a->{inode})                               if ( $a->{nlinks} > 0 );
+    flushMergeInodes();
+    attribWrite($attr, "$MergeDir$parent", "attrib", $DeltaMerge);
+}
+
+#
+# Remove a directory or file from its parent directory in the deleted backup.  AttribCache can't be used
+# for this, since its flush() removes the entries of files that were created after this backup.
+#
+sub deleteParentEntry
+{
+    my($path) = @_;
+    my($parent, $name) = parentDir($path);
+
+    return if ( !dirList("$DelTopDir$parent") );
+    my $attr = readAttribs("$DelTopDir$parent", $DelCompress);
+    my $a    = $attr->get($name);
+    #
+    # if it was created after this backup, there is nothing to delete, and this entry has to stay
+    #
+    return if ( !$a || $a->{type} == BPC_FTYPE_DELETED );
+    $attr->delete($name);
+    attribWrite($attr, "$DelTopDir$parent", "attrib", $DeltaDel);
+    $DeltaDel->update($a->{compress}, $a->{digest}, -1) if ( length($a->{digest}) );
+    uncountInode($a->{inode})                           if ( $a->{nlinks} > 0 );
+}
+
+#
+# Check if an fsck of the reference counts is already requested
+#
+sub needsFsck
+{
+    my($dir) = @_;
+
+    return grep({ $_->{name} =~ /^needFsck/ } @{dirList("$dir/refCnt") || []}) ? 1 : 0;
+}
+
+#
+# Copy the inodes of all the hardlinks in a directory to the merge backup, and count the references
+# of this directory there.  This is done before the directory is moved.
+#
 sub copyInodes
 {
     my($name, $path) = @_;
@@ -409,14 +892,11 @@ sub copyInodes
 
     my $attr = BackupPC::XS::Attrib::new($MergeCompress);
     if ( -f "$path/$name" && !$attr->read($path, $name) ) {
-        logMsg("Can't read attribute file $path/$name\n");
-        $Errors++;
-        return;
+        mergeFatal("can't read attribute file $path/$name");
     }
     my $digest = $attr->digest();
     if ( length($digest) ) {
         $DeltaMerge->update($MergeCompress, $digest, 1);
-        $DeltaDel->update($DelCompress, $digest, -1) if ( $DeltaDel );
     }
     my $idx = 0;
     my $a;
@@ -426,39 +906,32 @@ sub copyInodes
         my $fileUM = $a->{name};
         $FileCnt++;
         $DeltaMerge->update($a->{compress}, $a->{digest}, 1) if ( length($a->{digest}) );
-        $DeltaDel->update($a->{compress}, $a->{digest}, -1)  if ( $DeltaDel && length($a->{digest}) );
 
-        next if ( $a->{nlinks} == 0 );
-        #
-        # copy/update inode in merge, and reduce link count in delete backup
-        #
-        my $aInode = $AttrDel->getInode($a->{inode});
-        if ( !(my $inodeMerge = $AttrMerge->getInode($a->{inode})) ) {
-            #
-            # Copy the inode if it doesn't exist in Merge.
-            #
-            $AttrMerge->setInode($a->{inode}, $aInode);
-            $DeltaMerge->update($aInode->{compress}, $aInode->{digest}, 1)
-              if ( length($aInode->{digest}) );
-        }
-        if ( $DeltaDel && $aInode ) {
-            $aInode->{nlinks}--;
-            if ( $aInode->{nlinks} <= 0 ) {
-                $DeltaDel->update($DelCompress, $aInode->{digest}, -1) if ( $DeltaDel && length($aInode->{digest}) );
-                $AttrDel->deleteInode($a->{inode});
-            } else {
-                $AttrDel->setInode($a->{inode}, $aInode);
-            }
-        }
+        copyInode($a->{inode}) if ( $a->{nlinks} > 0 );
     }
     printProgress() if ( $FileCnt >= $FileCntNext );
+}
+
+#
+# Copy an inode to the merge backup, if it doesn't exist there
+#
+sub copyInode
+{
+    my($inode) = @_;
+    my $aInode = $AttrDel->getInode($inode);
+
+    return if ( !$aInode || mergeInodeGet($inode) );
+    $AttrMerge->setInode($inode, $aInode);
+    $MergeInodes->{$inode} = 1;
+    $DeltaMerge->update($aInode->{compress}, $aInode->{digest}, 1) if ( length($aInode->{digest}) );
 }
 
 sub mergeDir
 {
     my($name, $path) = @_;
 
-    if ( !-d $path || $path =~ m{^\./refCnt} || $path =~ m{^\./inode} ) {
+    mergeFatal("can't check $path ($!)") if ( !lstat($path) && !$!{ENOENT} );
+    if ( !-d _ || $path =~ m{^\./refCnt} || $path =~ m{^\./inode} ) {
         logMsg("mergeDir: skipping name = $name, path = $path\n") if ( $LogLevel >= 5 );
         return;
     }
@@ -473,16 +946,21 @@ sub mergeDir
 
     logMsg("mergeDir: delDir = $delDir, mergeDir = $mergeDir\n") if ( $LogLevel >= 6 );
 
-    my $attr = BackupPC::XS::Attrib::new($MergeCompress);
-    $attr->read($mergeDir, $name) if ( -d $mergeDir );
-    my $attrAll = $attr->get();
+    my $delList   = dirList($delDir);
+    my $mergeList = dirList($mergeDir);
+    my $attr      = $mergeList ? readAttribs($mergeDir, $MergeCompress) : BackupPC::XS::Attrib::new($MergeCompress);
+    my $attrAll   = $attr->get();
 
-    my($attrDelAll);
+    my($attrDelAll, @delAttribFiles, @uncount);
     my $dirty   = 0;
-    my $attrDel = BackupPC::XS::Attrib::new($DelCompress);
-    if ( -d $delDir ) {
-        $attrDel->read($delDir, $name);
+    my $attrDel;
+    if ( $delList ) {
+        $attrDel    = readAttribs($delDir, $DelCompress);
         $attrDelAll = $attrDel->get();
+        #
+        # an old-style attrib file gets another name when it is read
+        #
+        $delList = dirList($delDir)                             if ( grep({ $_->{name} eq "attrib" } @$delList) );
         $DeltaDel->update($DelCompress, $attrDel->digest(), -1) if ( $DeltaDel && length($attrDel->digest()) );
     }
     $bpc->flushXSLibMesgs();
@@ -492,39 +970,31 @@ sub mergeDir
     # to store attributes in deeper directories), since these
     # directories may not appear in the attrib file at this level.
     #
-    if ( defined(my $entries = BackupPC::DirOps::dirRead($bpc, $delDir)) ) {
-        foreach my $e ( @$entries ) {
-            next if ( $e->{name} eq "." || $e->{name} eq ".." || $e->{name} eq "inode" );
-            if ( $e->{name} =~ /^attrib/ ) {
-                if ( $e->{name} =~ /attrib_(.{16,})/ ) {
-                    my $digest = pack("H*", $1);
-                    $DeltaDel->update($DelCompress, $digest, -1) if ( $DeltaDel && $attrDel->digest() ne $digest );
-                }
-                logMsg("Removing attrib file $delDir/$e->{name}\n") if ( $LogLevel >= 5 );
-                unlink("$delDir/$e->{name}");
-            } elsif ( -d "$delDir/$e->{name}" ) {
-                my $fileUM = $bpc->fileNameUnmangle($e->{name});
-                next if ( $attrDelAll && defined($attrDelAll->{$fileUM}) );
-                $attrDelAll->{$fileUM} = {
-                    type     => BPC_FTYPE_DIR,
-                    noAttrib => 1,
-                };
+    foreach my $e ( @{$delList || []} ) {
+        next if ( $e->{name} eq "inode" );
+        if ( $e->{name} =~ /^attrib/ ) {
+            if ( $e->{name} =~ /attrib_(.{16,})/ ) {
+                my $digest = pack("H*", $1);
+                $DeltaDel->update($DelCompress, $digest, -1) if ( $DeltaDel && $attrDel->digest() ne $digest );
             }
-        }
-    }
-    if ( defined(my $entries = BackupPC::DirOps::dirRead($bpc, $mergeDir)) ) {
-        foreach my $e ( @$entries ) {
-            next if ( $e->{name} eq "."
-                || $e->{name} eq ".."
-                || $e->{name} eq "inode"
-                || !-d "$mergeDir/$e->{name}" );
+            push(@delAttribFiles, "$delDir/$e->{name}");
+        } elsif ( $e->{isDir} ) {
             my $fileUM = $bpc->fileNameUnmangle($e->{name});
-            next if ( $attrAll && defined($attrAll->{$fileUM}) );
-            $attrAll->{$fileUM} = {
+            next if ( $attrDelAll && defined($attrDelAll->{$fileUM}) );
+            $attrDelAll->{$fileUM} = {
                 type     => BPC_FTYPE_DIR,
                 noAttrib => 1,
             };
         }
+    }
+    foreach my $e ( @{$mergeList || []} ) {
+        next if ( $e->{name} eq "inode" || !$e->{isDir} );
+        my $fileUM = $bpc->fileNameUnmangle($e->{name});
+        next if ( $attrAll && defined($attrAll->{$fileUM}) );
+        $attrAll->{$fileUM} = {
+            type     => BPC_FTYPE_DIR,
+            noAttrib => 1,
+        };
     }
 
     #logMsg "MergeDir $mergeDir contents:\n", Dumper($attrAll);
@@ -533,6 +1003,18 @@ sub mergeDir
     foreach my $fileUM ( keys(%$attrDelAll) ) {
         my $a = $attrDelAll->{$fileUM};
         $FileCnt++;
+        #
+        # If a backup was interrupted, a directory that was created later can be left in the merge backup without
+        # its own entry.  It just says that its files were created later too.  Then the entry of the deleted
+        # backup is the correct one.  The directory itself has to stay, since older backups can contain a
+        # directory with this name.
+        #
+        if (   defined($attrAll->{$fileUM})
+            && $attrAll->{$fileUM}{noAttrib}
+            && $a->{type} != BPC_FTYPE_DIR
+            && !mergeHasFiles("$mergeDir/" . $bpc->fileNameEltMangle($fileUM)) ) {
+            delete($attrAll->{$fileUM});
+        }
         if ( defined(my $aMerge = $attrAll->{$fileUM}) ) {
             logMsg("Got del file $delDir/$fileUM, type $a->{type}; mergeDir has type $aMerge->{type}\n")
               if ( $LogLevel >= 7 );
@@ -561,23 +1043,17 @@ sub mergeDir
             logMsg("removing $delDir/$fileUM\n") if ( $LogLevel >= 7 );
             if ( $DeltaDel ) {
                 $DeltaDel->update($a->{compress}, $a->{digest}, -1);
-                if ( $a->{nlinks} > 0 && (my $aInode = $AttrDel->getInode($a->{inode})) ) {
-                    $aInode->{nlinks}--;
-                    if ( $aInode->{nlinks} <= 0 ) {
-                        $DeltaDel->update($DelCompress, $aInode->{digest}, -1) if ( $DeltaDel );
-                        $AttrDel->deleteInode($a->{inode});
-                    } else {
-                        $AttrDel->setInode($a->{inode}, $aInode);
-                    }
-                }
+                push(@uncount, $a->{inode}) if ( $a->{nlinks} > 0 );
             }
             next if ( $a->{type} != BPC_FTYPE_DIR );
             #
             # Since this is a directory and the merge file is not,
             # we need to remove the tree.
             #
-            my $file = $bpc->fileNameMangle($fileUM);
+            my $file = $bpc->fileNameEltMangle($fileUM);
+            mergeDeleted("$delDir/$file", "$mergeDir/$file");
             logMsg("removing directory tree $delDir/$fileUM\n") if ( $LogLevel >= 5 );
+            $DelChanged = 1;
             BackupPC::DirOps::RmTreeQuiet($bpc, "$delDir/$file", $DelCompress, $DeltaDel, $AttrDel, \&progressUpdate);
             next;
         }
@@ -601,115 +1077,144 @@ sub mergeDir
                 );
             }
             if ( $a->{nlinks} > 0 ) {
-                my $aInode = $AttrDel->getInode($a->{inode});
-                if ( $LogLevel >= 7 ) {
-                    my $digestStr = unpack("H*", $aInode->{digest});
-                    logMsg(
-                        "got del $fileUM inode $a->{inode} (type = $aInode->{type}, size = $aInode->{size}, nlinks = $aInode->{nlinks}, digest = $digestStr)\n"
-                    );
-                }
-                if ( !(my $inodeMerge = $AttrMerge->getInode($a->{inode})) ) {
-                    #
-                    # Copy the inode if it doesn't exist in Merge.
-                    #
-                    $AttrMerge->setInode($a->{inode}, $aInode);
-                    $DeltaMerge->update($aInode->{compress}, $aInode->{digest}, 1)
-                      if ( length($aInode->{digest}) );
-                    if ( $LogLevel >= 7 ) {
-                        my $digestStr = unpack("H*", $aInode->{digest});
-                        logMsg(
-                            "setting merge inode $a->{inode} (type = $aInode->{type}, size = $aInode->{size}, nlinks = $aInode->{nlinks}, digest = $digestStr)\n"
-                        );
-                    }
-                }
-                if ( $DeltaDel && $aInode ) {
-                    $aInode->{nlinks}--;
-                    if ( $aInode->{nlinks} <= 0 ) {
-                        $DeltaDel->update($DelCompress, $aInode->{digest}, -1) if ( $DeltaDel );
-                        $AttrDel->deleteInode($a->{inode});
-                        if ( $LogLevel >= 7 ) {
-                            my $digestStr = unpack("H*", $aInode->{digest});
-                            logMsg(
-                                "deleted del inode $a->{inode} (type = $aInode->{type}, size = $aInode->{size}, nlinks = $aInode->{nlinks}, digest = $digestStr)\n"
-                            );
-                        }
-                    } else {
-                        $AttrDel->setInode($a->{inode}, $aInode);
-                        if ( $LogLevel >= 7 ) {
-                            my $digestStr = unpack("H*", $aInode->{digest});
-                            logMsg(
-                                "updated del inode $a->{inode} (type = $aInode->{type}, size = $aInode->{size}, nlinks = $aInode->{nlinks}, digest = $digestStr)\n"
-                            );
-                        }
-                    }
-                }
+                copyInode($a->{inode});
+                push(@uncount, $a->{inode}) if ( $DeltaDel );
             }
             $dirty = 1;
         }
         next if ( $a->{type} != BPC_FTYPE_DIR );
         #
         # Since it's a directory, if it exists, move the whole thing over.
-        # We need to traverse the moved directory to make sure any referenced
+        # Before, we need to traverse the directory to make sure any referenced
         # inodes get moved over too and to update the reference counts added
-        # to the merge backup.
+        # to the merge backup.  If we are interrupted after the move, this can't
+        # be repeated.
         #
         my $file = $bpc->fileNameEltMangle($fileUM);
         if ( -d "$delDir/$file" ) {
+            findAll(\&copyInodes, "$delDir/$file");
+            flushMergeInodes();
             logMsg("renaming $delDir/$file to $mergeDir/$file\n") if ( $LogLevel >= 7 );
             if ( !rename("$delDir/$file", "$mergeDir/$file") ) {
                 #
                 # try again if the target directory doesn't exist
                 #
-                mkpath($mergeDir, 0, 0777) if ( !-d $mergeDir );
+                eval { mkpath($mergeDir, 0, 0777) } if ( !-d $mergeDir );
                 if ( !rename("$delDir/$file", "$mergeDir/$file") ) {
-                    logMsg("Can't move $delDir/$file to $mergeDir/$file; removing tree\n");
-                    #
-                    # need to remove this tree.
-                    #
-                    BackupPC::DirOps::RmTreeQuiet($bpc, "$delDir/$file", $DelCompress, $DeltaDel, \&progressUpdate);
-                    $Errors++;
-                    next;
+                    mergeFatal("can't move $delDir/$file to $mergeDir/$file ($!)");
                 }
             }
+            $DelChanged = 1;
+            findAll(\&uncountInodes, "$mergeDir/$file") if ( $DeltaDel );
         }
-        BackupPC::DirOps::find($bpc, {wanted => \&copyInodes}, "$mergeDir/$file", 1);
     }
     printProgress() if ( $FileCnt >= $FileCntNext );
 
     $bpc->flushXSLibMesgs();
+    flushMergeInodes();
+    attribWrite($attr, $mergeDir, $name, $DeltaMerge) if ( $dirty );
+    #
+    # Only now that the entries are stored in the merge backup, remove them from the deleted one
+    #
+    foreach my $file ( @delAttribFiles ) {
+        logMsg("Removing attrib file $file\n") if ( $LogLevel >= 5 );
+        $DelChanged = 1;
+        mergeFatal("can't remove $file ($!)") if ( !unlink($file) && -e $file );
+    }
+    uncountInode($_) foreach ( @uncount );
     if ( $MergeFilled ) {
         #
         # if the merge directory is filled, actually delete any files that have
-        # BPC_FTYPE_DELETED types
+        # BPC_FTYPE_DELETED types.  This has to be the last step: if we are interrupted and
+        # the deletion is repeated, they prevent that the files are copied from the deleted
+        # backup.
         #
         my $idx = 0;
-        my $a;
+        my($a, @deleted);
         while ( 1 ) {
             ($a, $idx) = $attr->iterate($idx);
             last if ( !defined($a) );
-            my $fileUM = $a->{name};
-            next if ( $a->{type} != BPC_FTYPE_DELETED );
-
+            push(@deleted, $a->{name}) if ( $a->{type} == BPC_FTYPE_DELETED );
+        }
+        foreach my $fileUM ( @deleted ) {
             logMsg("removing attrib for deleted file $mergeDir/$fileUM\n") if ( $LogLevel >= 7 );
             $attr->delete($fileUM);
-            $dirty = 1;
         }
-    }
-    if ( $dirty ) {
-        my $oldDigest = $attr->digest();
-        if ( !$attr->write($mergeDir, $name, $oldDigest, $DeltaMerge) ) {
-            my $digestStr = unpack("H*", $oldDigest);
-            logMsg("mergeDir: attr write to $mergeDir/$name failed (digest was $digestStr)\n");
+        attribWrite($attr, $mergeDir, $name, $DeltaMerge) if ( @deleted );
+        #
+        # There can still be directories that don't exist in this backup, and contain nothing but entries of
+        # the same type, see mergeDeleted().
+        #
+        foreach my $e ( grep({ $_->{isDir} && $_->{name} =~ /^f/ } @{dirList($mergeDir) || []}) ) {
+            my $a = $attr->get($bpc->fileNameUnmangle($e->{name}));
+            next if ( $a && $a->{type} == BPC_FTYPE_DIR || mergeHasFiles("$mergeDir/$e->{name}") );
+            BackupPC::DirOps::RmTreeQuiet($bpc, "$mergeDir/$e->{name}", $MergeCompress, $DeltaMerge, $AttrMerge,
+                \&progressUpdate);
         }
-        logMsg(sprintf(
-            "rewriting attrib file %s; digest is %s was %s\n",
-            "$mergeDir/$name",
-            unpack("H*", $attr->digest()),
-            unpack("H*", $oldDigest)
-        ))
-          if ( $LogLevel >= 5 );
     }
     $bpc->flushXSLibMesgs();
+}
+
+#
+# Write the attributes of a directory
+#
+sub attribWrite
+{
+    my($attr, $dir, $name, $delta) = @_;
+    my $oldDigest = $attr->digest();
+
+    if ( !$attr->write($dir, $name, $oldDigest, $delta) ) {
+        my $digestStr = unpack("H*", $oldDigest);
+        mergeFatal("attr write to $dir/$name failed (digest was $digestStr)");
+    }
+    logMsg(sprintf(
+        "rewriting attrib file %s; digest is %s was %s\n",
+        "$dir/$name",
+        unpack("H*", $attr->digest()),
+        unpack("H*", $oldDigest)
+    ))
+      if ( $LogLevel >= 5 );
+}
+
+#
+# The inodes of hardlinks have to be stored in the merge backup before the entries that use
+# them.  flush() of BackupPC::XS 0.63 doesn't return errors, so also check that they can be read.
+#
+sub flushMergeInodes
+{
+    return                                        if ( !%$MergeInodes );
+    mergeFatal("can't write inodes to $MergeDir") if ( $AttrMerge->flush(1) );
+    foreach my $inode ( keys(%$MergeInodes) ) {
+        mergeFatal("can't write inode $inode to $MergeDir") if ( !$AttrMerge->getInode($inode) );
+    }
+    $MergeInodes = {};
+}
+
+#
+# The merge can't be completed.  Keep the rest of the deleted backup, since it isn't stored
+# in the merge backup yet.  It is still listed, so the deletion can be repeated.  needFsck.del
+# makes sure that the counts are corrected.
+#
+sub mergeFatal
+{
+    my($mesg) = @_;
+
+    $bpc->flushXSLibMesgs();
+    logMsg("BackupPC_backupDelete: $mesg; giving up\n");
+    if ( !defined($ShareName) && !$DelChanged && !$wasPending ) {
+        #
+        # the backup is still complete
+        #
+        unlink("$DelTopDir/backupDelete.$_") foreach ( qw(forced keepLog inodes started) );
+    }
+    #
+    # new attrib files in the merge backup have to be counted
+    #
+    $DeltaMerge->flush() if ( $DeltaMerge );
+    $DeltaDel->flush()   if ( $DeltaDel );
+    system("$BinDir/BackupPC_refCountUpdate", "-h", $Host, "-o", 0, $opts{p} ? ("-p") : ());
+    print("__bpc_pidEnd__ $$\n") if ( !$opts{p} );
+    exit(1);
 }
 
 sub progressUpdate

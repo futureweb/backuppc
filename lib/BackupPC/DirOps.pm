@@ -44,6 +44,7 @@ use Cwd;
 use Encode qw/from_to encode_utf8/;
 use Data::Dumper;
 use File::Path;
+use Time::HiRes;
 
 # Configure Data::Dumper for consistent output with Perl 5.38+
 $Data::Dumper::Useqq    = 1;
@@ -240,6 +241,26 @@ sub find
 }
 
 #
+# If a program was killed while it replaced an attrib file, there are two of them in the directory, and only the
+# newest one counts.  Given the names of all the files of a directory, returns a hashref with the older ones.
+#
+sub oldAttribFiles
+{
+    my($dir, @names) = @_;
+    my(%files, %old);
+
+    foreach my $name ( @names ) {
+        push(@{$files{$1}}, $name) if ( $name =~ /^(attrib[\da-f]{0,2})_[\da-f]+$/ );
+    }
+    foreach my $list ( grep({ @$_ > 1 } values(%files)) ) {
+        my %time  = map({ $_ => (Time::HiRes::stat("$dir/$_"))[9] || 0 } @$list);
+        my @order = sort({ $time{$b} <=> $time{$a} } @$list);
+        $old{$_} = 1 foreach ( @order[1 .. $#order] );
+    }
+    return \%old;
+}
+
+#
 # Stripped down from File::Path.  In particular we don't print
 # many warnings and we try three times to delete each directory
 # and file -- for some reason the original File::Path rmtree
@@ -286,6 +307,7 @@ sub RmTreeQuietInner
         print(STDERR "RmTreeQuietInner: No root path(s) specified\n");
         return 1;
     }
+    my $oldAttrib = $attrCache ? oldAttribFiles(".", @$roots) : {};
     foreach $root ( @$roots ) {
         my($path, $name);
         $root =~ s{/+$}{};
@@ -315,6 +337,20 @@ sub RmTreeQuietInner
                 if ( !$attr->read(".", $name) ) {
                     print(STDERR "Can't read attribute file in $cwd/$path/$name\n");
                 }
+                if ( $name eq "attrib" && !-e $name ) {
+                    #
+                    # an old-style attrib file gets another name when it is read
+                    #
+                    $name .= "_" . (length($attr->digest()) ? unpack("H*", $attr->digest()) : "0");
+                }
+                #
+                # Only change the counts if the file is removed, otherwise this would be done again if the
+                # removal is repeated
+                #
+                if ( !unlink($name) && !unlink($name) ) {
+                    print(STDERR "Can't remove $cwd/$path/$name: $!\n");
+                    next;
+                }
                 my $fileCnt = 0;
                 my $d       = $attr->digest();
 
@@ -328,11 +364,11 @@ sub RmTreeQuietInner
                         $fileCnt++;
                         $deltaInfo->update($compress, $a->{digest}, -1)
                           if ( $deltaInfo && length($a->{digest}) );
-                        next if ( $a->{nlinks} == 0 || !$deltaInfo || !$attrCache );
+                        next if ( $a->{nlinks} == 0 || !$deltaInfo || !$attrCache || $oldAttrib->{$root} );
                         #
                         # If caller supplied deltaInfo and attrCache then updated the inodes too
                         #
-                        my $aInode = $attrCache->getInode($a->{inode});
+                        my $aInode = $attrCache->getInode($a->{inode}) || next;
                         $aInode->{nlinks}--;
                         if ( $aInode->{nlinks} <= 0 ) {
                             $deltaInfo->update($compress, $aInode->{digest}, -1);
@@ -343,6 +379,7 @@ sub RmTreeQuietInner
                     }
                 }
                 &$progressCB($fileCnt) if ( ref($progressCB) eq 'CODE' );
+                next;
             } else {
                 #
                 # the callback should know it's directories, not files in the non-ref

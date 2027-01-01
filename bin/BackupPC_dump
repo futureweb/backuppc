@@ -267,6 +267,7 @@ if ( $opts{e} ) {
             exit(1);
         }
     }
+    FinishDelete();
     BackupExpire($client);
     exit(0);
 }
@@ -399,7 +400,13 @@ if ( !$opts{i} && !$opts{f} && $StatusHost{backoffTime} > time ) {
 #
 # Now see if there are any old backups we should delete
 #
+my $deleteErr = FinishDelete();
 BackupExpire($client);
+if ( defined($deleteErr) ) {
+    print($LogFd $bpc->timeStamp, "dump failed: $deleteErr\n");
+    print("dump failed: $deleteErr\n");
+    exit(1);
+}
 
 #
 # Read Backup information, and if the most recent backup is v4, check
@@ -433,8 +440,7 @@ if (   @Backups
     while ( $i < @Backups ) {
         printf($LogFd "%sDeleting backup %d\n", $bpc->timeStamp, $Backups[$i]{num});
         printf("%sDeleting backup %d\n",        $bpc->timeStamp, $Backups[$i]{num}) if ( $opts{v} );
-        BackupRemove($client, $i, 1);
-        $bpc->BackupInfoWrite($client, @Backups);
+        last if ( BackupRemove($client, $i, 1) );
     }
     exit(0);
 }
@@ -874,6 +880,10 @@ if ( defined($newBkupNum) && !-d "$Dir/$newBkupNum" ) {
         exit(1);
     }
 }
+#
+# if an old directory is used again, it can contain the rest of a deleted backup
+#
+unlink(map({"$Dir/$newBkupNum/backupDelete.$_"} qw(started merged inodes forced keepLog)));
 if ( defined($newBkupNum) && !-d "$Dir/$newBkupNum/refCnt" ) {
     #
     # Create the new refCnt directory and flag it needing an fsck
@@ -1708,9 +1718,18 @@ sub BackupExpire
 {
     my($client) = @_;
     my($Dir)    = "$TopDir/pc/$client";
-    my($cntFull, $cntIncr, $firstFull, $firstIncr, $oldestIncr, $oldestFull, $changes);
+    my($cntFull, $cntIncr, $firstFull, $firstIncr, $oldestIncr, $oldestFull);
+    my $failed = {};
 
     return if ( defined(ReadBackups()) );
+    #
+    # Partly deleted backups don't count as backups that are kept
+    #
+    foreach my $b ( @Backups ) {
+        next if ( ($bpc->BackupDeleteState($client, $b->{num}) || "") eq "" );
+        $failed->{$b->{num}} = 1;
+        V3Failed($failed) if ( $b->{version} eq "" || $b->{version} =~ /^[23]\./ );
+    }
     if ( (ref($Conf{FullKeepCnt}) eq "ARRAY" ? @{$Conf{FullKeepCnt}} : $Conf{FullKeepCnt}) <= 0 ) {
         print($LogFd $bpc->timeStamp,
             "Invalid value for \$Conf{FullKeepCnt}=$Conf{FullKeepCnt}; not expiring any backups\n");
@@ -1722,11 +1741,11 @@ sub BackupExpire
         $cntFull    = $cntIncr    = 0;
         $oldestIncr = $oldestFull = 0;
         for ( my $i = 0 ; $i < @Backups ; $i++ ) {
+            $Backups[$i]{preV4} = ($Backups[$i]{version} eq "" || $Backups[$i]{version} =~ /^[23]\./) ? 1 : 0;
             #
             # don't consider any backups marked keep
             #
-            next if ( $Backups[$i]{keep} );
-            $Backups[$i]{preV4} = ($Backups[$i]{version} eq "" || $Backups[$i]{version} =~ /^[23]\./) ? 1 : 0;
+            next if ( $Backups[$i]{keep} || $failed->{$Backups[$i]{num}} );
             if ( $Backups[$i]{preV4} ) {
                 if ( $Backups[$i]{type} eq "full" ) {
                     $firstFull = $i if ( $cntFull == 0 );
@@ -1794,8 +1813,14 @@ sub BackupExpire
             for ( my $i = $firstIncr + $cntIncrDel - 1 ; $i >= $firstIncr ; $i-- ) {
                 print($LogFd $bpc->timeStamp, "Removing unfilled backup $Backups[$i]{num}\n");
                 $XferLOG->write(\"Removing unfilled backup $Backups[$i]{num}\n") if ( $XferLOG );
-                last                                                             if ( BackupRemove($client, $i, 1) );
-                $changes++;
+                my $num   = $Backups[$i]{num};
+                my $preV4 = $Backups[$i]{preV4};
+                next if ( !BackupRemove($client, $i, 1) );
+                if ( $preV4 ) {
+                    V3Failed($failed);
+                    last;
+                }
+                $failed->{$num} = 1;
             }
             next;
         }
@@ -1842,14 +1867,17 @@ sub BackupExpire
             # filled.)
             #
             if (
-                !$Backups[$firstFull]{preV4}
-                || (@Backups <= $firstFull + 1
-                    || !$Backups[$firstFull + 1]{noFill})
+                $Backups[$firstFull]{preV4}
+                ? (@Backups <= $firstFull + 1 || !$Backups[$firstFull + 1]{noFill})
+                : !MergesIntoUnfilled($firstFull)
             ) {
                 print($LogFd $bpc->timeStamp, "Removing filled backup $Backups[$firstFull]{num}\n");
                 $XferLOG->write(\"Removing filled backup $Backups[$firstFull]{num}\n") if ( $XferLOG );
-                last if ( BackupRemove($client, $firstFull, 1) );
-                $changes++;
+                my $num   = $Backups[$firstFull]{num};
+                my $preV4 = $Backups[$firstFull]{preV4};
+                next              if ( !BackupRemove($client, $firstFull, 1) );
+                V3Failed($failed) if ( $preV4 );
+                $failed->{$num} = 1;
                 next;
             }
         }
@@ -1858,10 +1886,32 @@ sub BackupExpire
         # Do new-style full backup expiry, which includes the the case
         # where $Conf{FullKeepCnt} is an array.
         #
-        last if ( !BackupFullExpire($client, \@Backups) );
-        $changes++;
+        last if ( !BackupFullExpire($client, \@Backups, $failed) );
     }
-    $bpc->BackupInfoWrite($client, @Backups) if ( $changes );
+}
+
+#
+# BackupPC 3 backups depend on each other.  If one of them can't be deleted, keep all of them, and only
+# expire the other ones.
+#
+sub V3Failed
+{
+    my($failed) = @_;
+
+    foreach my $b ( @Backups ) {
+        $failed->{$b->{num}} = 1 if ( $b->{version} eq "" || $b->{version} =~ /^[23]\./ );
+    }
+}
+
+#
+# If a filled backup is deleted, and the one before isn't filled, they are merged, and the one before is
+# filled now.  Then it would be deleted next, although it's one of the unfilled backups that should be kept,
+# and so on.  So keep the filled one until the unfilled ones before are deleted.
+#
+sub MergesIntoUnfilled
+{
+    my($i) = @_;
+    return $i > 0 && !$Backups[$i]{preV4} && !$Backups[$i - 1]{preV4} && $Backups[$i - 1]{noFill};
 }
 
 #
@@ -1869,7 +1919,7 @@ sub BackupExpire
 #
 sub BackupFullExpire
 {
-    my($client, $Backups) = @_;
+    my($client, $Backups, $failed) = @_;
     my $fullCnt    = 0;
     my $fullPeriod = $Conf{FillCycle} <= 0 ? $Conf{FullPeriod} : $Conf{FillCycle};
     my $nextFull;
@@ -1907,7 +1957,7 @@ sub BackupFullExpire
         #
         # don't consider any backups marked keep
         #
-        next if ( $Backups[$i]{keep} );
+        next if ( $Backups[$i]{keep} || $failed->{$Backups[$i]{num}} );
         if ( $Backups[$i]{preV4} ) {
             next if ( $Backups->[$i]{type} ne "full" );
         } else {
@@ -1938,7 +1988,7 @@ sub BackupFullExpire
             # Delete the full backup
             #
             #print("Deleting backup $Backups->[$i]{num} (i = $i, k = $k, nextFull = $nextFull, prevFull = $prevFull, fullKeepIdx = $fullKeepIdx, fullCnt = $fullCnt)\n");
-            unshift(@delete, $i);
+            unshift(@delete, $i) if ( !MergesIntoUnfilled($i) );
         } else {
             #printf("Keeping backup $Backups->[$i]{num} (i = $i, k = $k, nextFull = $nextFull, prevFull = $prevFull, fullKeepIdx = $fullKeepIdx, fullCnt = $fullCnt, keepPeriod = %.3g, delta = %.3g)\n", $keepPeriod / (24 * 3600), (time - $Backups->[$i]{startTime}) / (24 * 3600));
             $fullCnt++;
@@ -1960,7 +2010,14 @@ sub BackupFullExpire
     for ( my $i = @delete - 1 ; $i >= 0 ; $i-- ) {
         print($LogFd $bpc->timeStamp, "Removing filled backup $Backups->[$delete[$i]]{num}\n");
         $XferLOG->write(\"Removing filled backup $Backups->[$delete[$i]]{num}\n") if ( $XferLOG );
-        BackupRemove($client, $delete[$i], 1);
+        my $num   = $Backups->[$delete[$i]]{num};
+        my $preV4 = $Backups->[$delete[$i]]{preV4};
+        next if ( !BackupRemove($client, $delete[$i], 1) );
+        if ( $preV4 ) {
+            V3Failed($failed);
+            last;
+        }
+        $failed->{$num} = 1;
     }
     return @delete;
 }
@@ -2058,19 +2115,59 @@ sub ReadBackupsOrExit
 }
 
 #
-# Removes a specific backup, or a sharename within a backup
+# If the deletion of a backup was interrupted, some of its files are only in the backup before, or it
+# is still in the list.  So finish it before anything else is changed.  Returns an error message if
+# the next backup can't be started, or undef.
+#
+sub FinishDelete
+{
+    my $err = ReadBackups();
+    return $err if ( defined($err) );
+
+    foreach my $num ( map({ $_->{num} } @Backups) ) {
+        my $state = $bpc->BackupDeleteState($client, $num);
+        print($LogFd $bpc->timeStamp, "Can't check $Dir/$num: $!\n") if ( !defined($state) );
+        next                                                         if ( !$state );
+        print($LogFd $bpc->timeStamp, "Finishing the interrupted deletion of backup $num\n");
+        my($idx) = grep({ $Backups[$_]{num} == $num } 0 .. $#Backups);
+        BackupRemove($client, $idx, !-e "$Dir/$num/backupDelete.keepLog", undef, -e "$Dir/$num/backupDelete.forced");
+    }
+    #
+    # the directory of a deleted backup that isn't in the list anymore
+    #
+    foreach my $num ( grep({/^\d+$/} @{BackupPC::DirOps::dirReadNames($bpc, $Dir)}) ) {
+        next if ( grep({ $_->{num} == $num } @Backups) || !$bpc->BackupDeleteState($client, $num) );
+        next if ( grep({ !/^(\.\.?|refCnt|backupDelete\..*)$/ } @{BackupPC::DirOps::dirReadNames($bpc, "$Dir/$num")}) );
+        BackupPC::DirOps::RmTreeQuiet($bpc, "$Dir/$num", -2);
+    }
+    #
+    # If it still doesn't work, the other backups are complete nevertheless.  But the next backup would be
+    # based on the last one.
+    #
+    return if ( !@Backups );
+    my $state = $bpc->BackupDeleteState($client, $Backups[-1]{num});
+    return "can't check $Dir/$Backups[-1]{num}: $!" if ( !defined($state) );
+    return                                          if ( $state eq "" );
+    return "the deletion of the last backup $Backups[-1]{num} was interrupted, and can't be finished";
+}
+
+#
+# Removes a specific backup, or a sharename within a backup.  Backups with the keep flag are only removed
+# with $force.
 #
 sub BackupRemove
 {
-    my($client, $idx, $removeXferLOG, $shareName) = @_;
+    my($client, $idx, $removeXferLOG, $shareName, $force) = @_;
     my $t    = time;
     my $pids = {};
 
     my $fileExt = $Backups[$idx]{compress} > 0 ? ".z" : "";
     my $bkupNum = $Backups[$idx]{num};
-    my @args    = ("-h", $client, "-n", $Backups[$idx]{num}, "-l", "-m");
+    my @args    = ("-h", $client, "-n", $Backups[$idx]{num}, "-m");
 
-    if ( $Backups[$idx]{keep} ) {
+    push(@args, "-l") if ( !$removeXferLOG );
+    push(@args, "-f") if ( $force );
+    if ( $Backups[$idx]{keep} && !$force ) {
         #
         # this shouldn't happen, but report an error if it does
         #
@@ -2086,8 +2183,6 @@ sub BackupRemove
         print("__bpc_progress_state__ delete #$bkupNum\n") if ( !$opts{p} );
     }
     push(@args, "-p") if ( $opts{p} );
-
-    unlink("$Dir/XferLOG.$bkupNum$fileExt") if ( !defined($shareName) && $removeXferLOG );
 
     $bpc->cmdSystemOrEval(
         ["$BinDir/BackupPC_backupDelete", @args],
@@ -2113,7 +2208,23 @@ sub BackupRemove
       if ( defined($XferLOG) );
     pidHandler();
     if ( !defined($shareName) ) {
+        #
+        # BackupPC_backupDelete updates the list of backups.  After an error, the backup can
+        # still exist.  Then it has to remain in the list, so that the deletion is repeated.
+        #
+        my @current = $bpc->BackupInfoRead($client);
+        if ( defined($bpc->BackupInfoError()) || grep({ $_->{num} == $bkupNum } @current) ) {
+            print($LogFd $bpc->timeStamp, "Backup $bkupNum couldn't be deleted\n");
+            return $ret || 1;
+        }
+        unlink("$Dir/XferLOG.$bkupNum$fileExt") if ( $removeXferLOG );
         splice(@Backups, $idx, 1);
+        #
+        # If the last backup before a filled one is deleted, the one before is filled now
+        #
+        foreach my $b ( @current ) {
+            $_->{noFill} = $b->{noFill} foreach ( grep({ $_->{num} == $b->{num} } @Backups) );
+        }
     }
     return $ret;
 }

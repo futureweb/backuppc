@@ -126,6 +126,10 @@ if ( @Backups == 0 || !defined($lastIdx) ) {
     print(STDERR "BackupPC_backupDuplicate: no backups on host $Host\n");
     exit(1);
 }
+if ( $bpc->BackupDeleteState($Host, $lastNum) ne "" ) {
+    print(STDERR "BackupPC_backupDuplicate: the deletion of backup #$lastNum was interrupted\n");
+    exit(1);
+}
 my $Compress = $Backups[$lastIdx]{compress};
 my $SrcDir   = "$TopDir/pc/$Host/$lastNum";
 my $Inode    = 1;
@@ -213,10 +217,10 @@ if ( $Backups[$lastIdx]{version} >= 4 ) {
             $ErrorCnt++;
             next;
         }
-        $ac->flush(1);
+        $ErrorCnt++ if ( $ac->flush(1) );
     }
     $Backups[$newIdx]{inodeLast} = $Inode + 1;
-    $deltaInfo->flush();
+    $ErrorCnt++ if ( $deltaInfo->flush() );
     printProgress();
 }
 
@@ -263,6 +267,19 @@ sub copy_v4_file
         return;
     }
     next if ( $path =~ m{^\./rsyncTmp\.\d+\.\d+\.\d+$} );    # skip rsyncTmp files
+    if ( $name =~ /^attrib/ ) {
+        #
+        # Older attrib files that are left over aren't copied, since the copy could look newer.  So the counts
+        # that are copied too are a bit too high.
+        #
+        my($dir) = $path =~ m{(.*)/};
+        if ( BackupPC::DirOps::oldAttribFiles($dir, map({ $_->{name} } @{BackupPC::DirOps::dirRead($bpc, $dir) || []}))
+            ->{$name} ) {
+            mkdir("$DestDir/refCnt", 0770) if ( !-d "$DestDir/refCnt" );
+            open(my $fh, ">", "$DestDir/refCnt/needFsck.dup");
+            return;
+        }
+    }
     if ( !copy($path, "$DestDir/$path") ) {
         print(STDERR "Can't copy $path to $DestDir/$path\n");
         $ErrorCnt++;

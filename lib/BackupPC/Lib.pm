@@ -325,6 +325,28 @@ sub BackupInfoWrite
     return $bpc->{storage}->BackupInfoWrite($host, @Backups);
 }
 
+#
+# Before BackupPC_backupDelete deletes a whole backup, it creates the empty file "backupDelete.started" in
+# its directory.  As soon as everything that the older backups need is stored there, it adds
+# "backupDelete.merged".  They are removed at last, when the backup isn't in the list anymore.  So if the
+# deletion is interrupted, it can be finished later.  backupDelete.forced and backupDelete.keepLog mean
+# that the options -f and -l were used.
+#
+# BackupDeleteState() returns "started" or "merged" in this case, otherwise "", or undef if it can't be
+# checked (with the error in $!).
+#
+sub BackupDeleteState
+{
+    my($bpc, $host, $num) = @_;
+
+    foreach my $state ( qw(merged started) ) {
+        return $state if ( -e "$bpc->{TopDir}/pc/$host/$num/backupDelete.$state" );
+        return        if ( !$!{ENOENT} );
+    }
+    return "";
+}
+
+
 sub RestoreInfoRead
 {
     my($bpc, $host) = @_;
