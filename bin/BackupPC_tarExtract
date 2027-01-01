@@ -563,6 +563,18 @@ sub TarReadFile
     my $f = TarReadFileInfo($fh) || return;
     my($file, $exist, $digest);
 
+    if ( BackupPC::DirOps::nameTooLong($bpc, $AttrNew, $f->{name}, $f->{type} == BPC_FTYPE_DIR) ) {
+        print("The names of the directories are too long:\n");
+        logFileAction("skip", $f);
+        $Errors++;
+        my $size = $f->{type} =~ /^[1-6]$/ ? 0 : $f->{size};
+        for ( my $n = $size ; $n > 0 && !$Abort ; $n -= $BufSize ) {
+            TarRead($fh, $n < $BufSize ? $n : $BufSize);
+        }
+        TarFlush($fh, $size);
+        return !$Abort;
+    }
+
     parentDirs($f);
     my $same = 0;
 
@@ -664,7 +676,7 @@ sub TarReadFile
             logFileAction("same", $f) if ( $Conf{XferLogLevel} >= 1 );
             return 1;
         }
-        my $aTarget = $AttrNew->get($target);
+        my $aTarget = BackupPC::DirOps::nameTooLong($bpc, $AttrNew, $target) ? undef : $AttrNew->get($target);
 
         $aTarget->{poolPath} = $bpc->MD52Path($aTarget->{digest}, $aTarget->{compress})
           if ( $aTarget && length($aTarget->{digest}) );

@@ -203,14 +203,26 @@ $t->backupsOk("files that can't be read");
 system("rm", "-r", map {"$t->{dir}/client/$_"} qw(secret other));
 
 #
-# Restore to another directory
+# A directory whose name is too long for the server
 #
+$t->client("x" x 255 . "/file" => "x\n", "top" => "again\n");
+$num = $t->dump("-i");
+ok(defined($num), "backup without this directory") or diag($t->{output});
+is($t->restore($num)->{top}, "again\n", "it has the other files");
+system("rm", "-r", "$t->{dir}/client/" . "x" x 255);
+delete($t->{expected}{$num}{$_}) foreach ( "x" x 255, "x" x 255 . "/file" );
+
+#
+# Restore to another directory.  The directories @TargetDirs exist already.
+#
+my @TargetDirs;
+
 sub restore
 {
     my($num, $charset, @files) = @_;
     my $dir = "$t->{dir}/target";
     system("rm", "-rf", $dir);
-    mkdir($dir);
+    mkdir($_) foreach ( $dir, map {"$dir/$_"} @TargetDirs );
     my $list = join(", ", map {"'$_'"} @files);
     $t->write("$t->{dir}/data/pc/h1/RestoreReq.1.1", <<"EOF");
 %RestoreReq = (
@@ -236,18 +248,26 @@ unlike($t->{output}, qr/[1-9]\d* xferErrs|failed/, "no errors") or diag($t->{out
 # The attributes of a directory in an older backup can't be read
 #
 SKIP: {
-    skip("root can read each file", 3) if ( $> == 0 );
+    skip("root can read each file", 6) if ( $> == 0 );
     $t->client("dir/a" => "the newest contents\n", "dir/b" => "the newest contents\n");
     check("-i", "another change");
+    $t->client("dir/a" => "the last contents\n", "dir/b" => "the last contents\n");
+    check("-i", "and the next one");
     my($old) = reverse(grep { $_ < ($t->nums())[-1] } $t->nums());
     my($dir) = glob("$t->{dir}/data/pc/h1/$old/f*/fdir");
     my($attr) = map { s{.*_}{}; $_ } glob("$dir/attrib_*");
     my($pool) = grep { m{/\Q$attr\E$} } $t->poolFiles();
     my $mode = (stat($pool))[2] & 0777;
+    @TargetDirs = ("dir");
+    is(restore($old, "", "/dir/a", "/dir/b")->{"dir/b"}, "the newest contents\n", "restore two files of an older backup");
     chmod(0, $pool);
-    is_deeply(restore($old, "", "/dir/a", "/dir/b"), {}, "nothing is restored");
+    is_deeply(restore($old, "", "/dir/a", "/dir/b"), {dir => "(directory)"}, "nothing is restored");
     like($t->{output}, qr/[1-9]\d* (files or directories couldn't be restored|xferErrs)/, "but there is an error") or diag($t->{output});
     chmod($mode, $pool);
+    chmod(0,     $dir);
+    is_deeply(restore($old, "", "/dir/a", "/dir/b"), {dir => "(directory)"}, "nothing is restored if the directory can't be read");
+    like($t->{output}, qr/[1-9]\d* (files or directories couldn't be restored|xferErrs)/, "there is an error too") or diag($t->{output});
+    chmod(0750, $dir);
 }
 
 $t->nightly(3);

@@ -893,6 +893,11 @@ sub handleDir
         my $fullName = "$t->{shareName}/$f->{name}";
         $fullName =~ s{/+}{/}g;
         next if ( !$t->checkIncludeExclude($fullName) );
+        if ( BackupPC::DirOps::nameTooLong($bpc, $AttrNew, $f->{name}, $f->{type} == BPC_FTYPE_DIR) ) {
+            $t->fileError($f->{name}, $f, "the names of the directories are too long");
+            $expectedFiles{$f->{name}}++;
+            next;
+        }
 
         #
         # handle based on filetype

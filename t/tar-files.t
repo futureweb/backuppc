@@ -6,6 +6,7 @@
 use strict;
 use warnings;
 
+use Cwd;
 use FindBin;
 use Test::More;
 use lib "$FindBin::Bin/lib";
@@ -414,18 +415,22 @@ subtest(
 #
 subtest(
     "new share" => sub {
-        newArchiveHost();
-        backupArchive("-f", [["5", "./"], ["0", "./x", "x\n"]], x => "x\n");
-        backupArchive("-i", [["5", "./"]], x => "x\n");
-        open(my $fh, ">>", "$t->{dir}/conf/config.pl") or die("Can't write config.pl: $!\n");
-        print($fh "\$Conf{TarShareName} = ['$t->{dir}/client', '/new'];\n1;\n");
-        close($fh);
-        backupArchive("-i", [["0", "d/x", "x\n"]], d => $D, "d/x" => "x\n", x => "x\n");
-        my $out = $t->run("BackupPC_ls", "-h", "h1", "-n", 1, "-s", "/new", "/");
-        unlike($out, qr{^d.*/$}m, "not in the previous backup");
-        $out = $t->run("BackupPC_ls", "-h", "h1", "-n", 2, "-s", "/new", "/");
-        like($out, qr{d/$}m, "in the new backup");
-        $t->backupsOk("other share");
+        foreach my $archive ( [["0", "d/x", "x\n"]], [["5", "./"], ["5", "./d/"], ["0", "./d/x", "x\n"]] ) {
+            newArchiveHost();
+            backupArchive("-f", [["5", "./"], ["0", "./x", "x\n"]], x => "x\n");
+            backupArchive("-i", [["5", "./"]], x => "x\n");
+            open(my $fh, ">>", "$t->{dir}/conf/config.pl") or die("Can't write config.pl: $!\n");
+            print($fh "\$Conf{TarShareName} = ['$t->{dir}/client', '/new'];\n1;\n");
+            close($fh);
+            backupArchive("-i", $archive, d => $D, "d/x" => "x\n", x => "x\n");
+            my $out = $t->run("BackupPC_ls", "-h", "h1", "-n", 1, "-s", "/new", "/");
+            unlike($out, qr{^d.*/$}m, "not in the previous backup");
+            $out = $t->run("BackupPC_attribPrint", "$t->{dir}/data/pc/h1/1/attrib");
+            like($out, qr{'/new' => \{[^\}]*"type" => 10,}, "it's marked as created later");
+            $out = $t->run("BackupPC_ls", "-h", "h1", "-n", 2, "-s", "/new", "/");
+            like($out, qr{d/$}m, "in the new backup");
+            $t->backupsOk("other share");
+        }
     }
 );
 
@@ -468,5 +473,77 @@ foreach my $files ( ["etc/passwd", "etc/a/b/c"], [] ) {
         }
     );
 }
+
+subtest(
+    "backup of an older version, and then the files of a directory aren't in a row" => sub {
+        my @files = qw(etc/passwd var/x etc/a/b/c);
+        $t = TestBackupPC->new();
+        $t->client(map { ($_ => "$_\n") } @files);
+        my $prog = "$t->{dir}/install/bin/BackupPC_tarExtract";
+        my $new  = $t->read($prog);
+        (my $old = $new) =~ s/^    parentDirs\(\$f\);\n//m or die("Can't change BackupPC_tarExtract\n");
+        $t->write($prog, $old, 0755);
+        config(@files);
+        is($t->dump("-f"), 0, "full backup");
+        is($t->dump("-i"), 1, "incremental backup");
+        $t->write($prog, $new, 0755);
+        is($t->dump("-f"), 2, "full backup with the new version");
+        $t->backupsOk("all files", 1, 2);
+    }
+);
+
+SKIP: {
+    skip("root can read each file", 1) if ( $> == 0 );
+    subtest(
+        "a directory with hardlinks can't be read for a moment" => sub {
+            newArchiveHost();
+            my $links = [@dir, ["0", "./d/a", "links\n"], ["1", "./d/b", "./d/a"], ["0", "./top", "top\n"]];
+            my %links = (d => $D, "d/a" => "links\n", "d/b" => "links\n", top => "top\n");
+            backupArchive("-f", $links, %links);
+            backupArchive("-i", [["5", "./"]], %links);
+            my($dir) = glob("$t->{dir}/data/pc/h1/1/f*/fd");
+            chmod(0, $dir);
+            $t->write("$t->{dir}/archive", archive(["5", "./"], ["0", "./top", "top\n"]));
+            $t->run("BackupPC_dump", "-m", "-f", "h1");
+            unlike($t->{output}, qr/backup complete/, "backup fails");
+            chmod(0750, $_) foreach ( glob("$t->{dir}/data/pc/h1/[0-9]*/f*/fd") );
+            backupArchive("-f", [["5", "./"], ["0", "./top", "top\n"]], top => "top\n");
+            $t->backupsOk("no backup lost the contents of the links", 0, 1, ($t->nums())[-1]);
+        }
+    );
+}
+
+subtest(
+    "directories whose names are too long" => sub {
+        $t = TestBackupPC->new();
+        $t->client("dir/file" => "1\n");
+        config();
+        is($t->dump("-f"), 0, "backup");
+        my $name = "x" x 255;
+        $t->client("$name/file" => "2\n");
+        change("dir/new");
+        #
+        # a deep directory, for which there isn't enough space for the attrib file
+        #
+        my $path = "$t->{dir}/client";
+        my $max  = 4095 - 30 - length("$t->{dir}/data/pc/h1/1/f" . "%2f" x ($path =~ tr{/}{}) . $path);
+        my $cwd  = Cwd::getcwd();
+        chdir($path);
+        for ( my $len = 0 ; $len < $max ; $len += 102 ) {
+            my $part = "y" x ($max - $len > 102 ? 100 : $max - $len);
+            mkdir($part) && chdir($part) or die("can't create $part: $!\n");
+        }
+        open(my $fh, ">", "file");
+        close($fh);
+        chdir($cwd);
+        foreach my $type ( "-i", "-f" ) {
+            my $num = $t->dump($type);
+            ok(defined($num), "next backup is complete, $type") or diag($t->{output});
+            like($t->restore($num)->{"dir/new"}, qr/^changed/, "it has the other files");
+        }
+        system("rm", "-rf", "$path/" . "y" x 100, "$path/$name");
+        $t->backupsOk("the next one", $t->dump("-f"));
+    }
+);
 
 done_testing();

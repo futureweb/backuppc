@@ -242,6 +242,27 @@ sub dirContainsAttrib
 }
 
 #
+# Each directory of a client is a directory with its attrib file in the backup too.  Returns true if this isn't
+# possible since the names are too long.  Without this check, nothing of the backup could be completed, since
+# the attributes can't be written.  There has to be some space for a higher number of the backup.
+#
+sub nameTooLong
+{
+    my($bpc, $attr, $name, $isDir) = @_;
+
+    return 0 if ( length($name) < 80 );
+    #
+    # BackupPC::XS uses buffers with 8192 characters, so check the name before it is used there
+    #
+    return 1 if ( length($name) > 6000 );
+    my $dir = $name;
+    $dir =~ s{(^|/)[^/]*$}{} if ( !$isDir );
+    $dir = $bpc->fileNameMangle($dir);
+    return 1 if ( length($attr->getFullMangledPath("")) + 1 + length($dir) > 4095 - 80 );
+    return grep({ length($_) > 255 } split(m{/}, $dir)) ? 1 : 0;
+}
+
+#
 # Returns 1 if there are attributes of files below this directory of a backup.  An empty attrib file (attrib_0),
 # and a temporary one of an interrupted program don't count.
 #
