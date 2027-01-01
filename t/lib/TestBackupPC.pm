@@ -260,9 +260,22 @@ sub runStopped
 sub runSteps
 {
     my($self, $what, $steps, $prog, @args) = @_;
+    my @cmd = $self->stepsCommand($what, $steps, "$self->{dir}/install/bin/$prog");
     $self->pipe(sub {
         $SIG{XFSZ} = "IGNORE";
-        exec($^X, "-I$self->{dir}/install/lib", "-e", <<'EOF', $what, $steps, "$self->{dir}/install/bin/$prog", @args);
+        exec(@cmd, @args);
+    });
+}
+
+#
+# The command that runs a program this way
+#
+sub stepsCommand
+{
+    my($self, $what, $steps, $path) = @_;
+    my $file = "$self->{dir}/install/steps.pl";
+
+    $self->write($file, <<'EOF') if ( !-f $file );
 my($what, $steps, $pid);
 sub step
 {
@@ -308,7 +321,7 @@ $0 = shift(@ARGV);
 do($0);
 die($@) if ( $@ );
 EOF
-    });
+    return ($^X, "-I$self->{dir}/install/lib", $file, $what, $steps, $path);
 }
 
 #
@@ -370,7 +383,7 @@ sub tree
             wanted   => sub {
                 return if ( $_ eq $root );
                 (my $name = $_) =~ s{^\Q$root\E/}{};
-                $files{$name} = -d $_ ? "(directory)" : $self->read($_);
+                $files{$name} = -l $_ ? "-> " . readlink($_) : -d $_ ? "(directory)" : $self->read($_);
             }
         },
         $root

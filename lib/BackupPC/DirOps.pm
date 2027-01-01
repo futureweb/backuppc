@@ -51,10 +51,10 @@ $Data::Dumper::Useqq    = 1;
 $Data::Dumper::Sortkeys = 1;
 $Data::Dumper::Terse    = 0;
 
-use BackupPC::XS;
+use BackupPC::XS qw(:all);
 use BackupPC::Storage;
 
-use vars qw( $IODirentOk $IODirentLoaded );
+use vars qw( $IODirentOk $IODirentLoaded $ReadErrCnt $XSErrCnt );
 use vars qw(@ISA @EXPORT @EXPORT_OK %EXPORT_TAGS);
 
 require Exporter;
@@ -81,6 +81,11 @@ BEGIN {
 #
 # The need to match the constants in IO::Dirent
 #
+#
+# With an older version of BackupPC::XS, this is the highest number of directories that are handled one by one
+#
+my $FlushTreeMax = 1000;
+
 use constant BPC_DT_UNKNOWN => 0;
 use constant BPC_DT_FIFO    => 1;     ## named pipe (fifo)
 use constant BPC_DT_CHR     => 2;     ## character special
@@ -109,6 +114,8 @@ use constant BPC_DT_SOCK    => 12;    ## socket
 # If IO::Dirent is successful if will get type and inode for free.
 # Otherwise, a stat is done on each file, which is more expensive.
 #
+# If the directory can't be read, the list is empty or not complete, and $ReadErrCnt is incremented.
+#
 sub dirRead
 {
     my($bpc, $path, $need) = @_;
@@ -116,7 +123,11 @@ sub dirRead
 
     from_to($path, "utf8", $need->{charsetLegacy})
       if ( $need->{charsetLegacy} ne "" );
-    return [] if ( !opendir(my $fh, $path) );
+    my $fh;
+    if ( !opendir($fh, $path) ) {
+        $ReadErrCnt++;
+        return [];
+    }
     if ( $IODirentLoaded && !$IODirentOk ) {
         #
         # Make sure the IO::Dirent really works - some installs
@@ -156,7 +167,9 @@ sub dirRead
         @entries = sort({ $a->{inode} <=> $b->{inode} } readdirent($fh));
         map { $_->{type} = 0 + $_->{type} } @entries;    # make type numeric
     } else {
+        $!       = 0;
         @entries = map { {name => $_} } readdir($fh);
+        $ReadErrCnt++ if ( $! );
     }
     closedir($fh);
     if ( defined($need) && %$need > 0 ) {
@@ -166,6 +179,7 @@ sub dirRead
                 && (!$need->{type}  || defined($entries[$i]{type}))
                 && (!$need->{nlink} || defined($entries[$i]{nlink})) );
             my @s = stat("$path/$entries[$i]{name}");
+            $ReadErrCnt++ if ( !@s );
             $entries[$i]{nlink} = $s[3] if ( $need->{nlink} );
             if ( $need->{inode} && !defined($entries[$i]{inode}) ) {
                 $addInode = 1;
@@ -224,6 +238,377 @@ sub dirContainsAttrib
     my $entries = BackupPC::DirOps::dirRead($bpc, $dir);
     foreach my $e ( @$entries ) {
         return $e->{name} if ( $e->{name} =~ /^attrib/ );
+    }
+}
+
+#
+# Returns 1 if there are attributes of files below this directory of a backup.  An empty attrib file (attrib_0),
+# and a temporary one of an interrupted program don't count.
+#
+sub dirHasFiles
+{
+    my($bpc, $dir) = @_;
+
+    my $names = -d $dir ? BackupPC::DirOps::dirReadNames($bpc, $dir) : undef;
+    return 0 if ( !defined($names) );
+    return 1 if ( grep { /^attrib(_[\da-f]{2,})?$/ } @$names );
+    foreach my $name ( @$names ) {
+        return 1 if ( $name =~ /^f/ && BackupPC::DirOps::dirHasFiles($bpc, "$dir/$name") );
+    }
+    return 0;
+}
+
+#
+# Everything in a directory of a backup, given its AttribCache: a hashref with the attributes of each name.  If
+# only something below a directory was changed, it can exist without an entry; then noAttrib is set.  If something
+# can't be read, $ReadErrCnt is incremented.
+#
+sub dirAttribAll
+{
+    my($bpc, $attr, $name, $compress) = @_;
+    xsErrorCnt();
+    my $all   = $attr->getAll($name, 1) || {};
+    my $path  = $attr->getFullMangledPath($name);
+    my $names = -d $path ? BackupPC::DirOps::dirReadNames($bpc, $path) || [] : [];
+
+    delete($all->{$_}) foreach ( ".", ".." );
+    if ( !%$all && grep { /^attrib_[\da-f]{2,}$/ } @$names ) {
+        #
+        # Either everything was removed, and this isn't written yet, or the attrib file couldn't be read.  For
+        # BackupPC::XS, a directory that can't be read is empty.
+        #
+        $attr->flush(0, $name);
+        $all   = $attr->getAll($name, 1) || {};
+        $names = BackupPC::DirOps::dirReadNames($bpc, $path) || [];
+        delete($all->{$_}) foreach ( ".", ".." );
+        $ReadErrCnt++ if ( !%$all && grep { /^attrib_[\da-f]{2,}$/ } @$names );
+    }
+    $ReadErrCnt++ if ( xsErrorCnt() );
+    foreach my $e ( @$names ) {
+        next if ( $e !~ /^f/ );
+        my $nameUM = $bpc->fileNameUnmangle($e);
+        next if ( $all->{$nameUM} || !-d "$path/$e" );
+        $all->{$nameUM} = {type => BPC_FTYPE_DIR, compress => $compress, noAttrib => 1};
+    }
+    $bpc->flushXSLibMesgs();
+    return $all;
+}
+
+#
+# While a new backup is made, the previous one only keeps what is different there.  This function has to be called
+# before the entry $name of the new backup is replaced or removed.  $a are its attributes, or undef if there is no
+# such entry.  They are moved to the previous backup, unless it already has other ones, which are older.
+#
+# $m is a hashref with
+#    AttrNew, DeltaNew    AttribCache and DeltaRefCnt of the new backup
+#    AttrOld, DeltaOld    the same for the previous one; undef if it's independent of the new one
+#    client, numNew, numOld, compress
+#    log                  callback with the arguments level and message
+#    oldDirs              empty hashref at the start, for oldDirAdd()
+#
+# Returns the number of errors.  Then the caller must not continue, since a new entry would hide the previous one,
+# which isn't (completely) in old.
+#
+sub moveToOld
+{
+    my($bpc, $m, $name, $a) = @_;
+    my($new, $old) = ($m->{AttrNew}, $m->{AttrOld});
+    my $aOld    = $old ? $old->get($name) : undef;
+    my $pathNew = $new->getFullMangledPath($name);
+
+    if ( !$a || !keys(%$a) ) {
+        #
+        # get() also returns undef if the inode of a hardlink can't be read
+        #
+        my $raw = $new->get($name, 0, 1);
+        if ( $raw && $raw->{nlinks} > 0 ) {
+            if ( !inodeIsMissing($bpc, $m, $raw->{inode}) ) {
+                $m->{log}->(0, "moveToOld($name): can't read inode $raw->{inode}");
+                return 1;
+            }
+            $a = $raw;
+        }
+    }
+    if ( (!$a || !keys(%$a)) && BackupPC::DirOps::dirHasFiles($bpc, $pathNew) ) {
+        #
+        # Earlier versions could make directories without an entry
+        #
+        $a = {
+            name  => $name, type => BPC_FTYPE_DIR, mode => 0755, uid => 0, gid => 0, size => 0,
+            mtime => (stat($pathNew))[9], inode => 0, nlinks => 0, compress => $m->{compress}
+        };
+    }
+    if ( !$a || !keys(%$a) ) {
+        #
+        # A new file will be created.  If there is something in old, it was already moved there.
+        # A directory without an entry (see below) has been moved without one too.
+        #
+        if ( $old && !$aOld && !oldHasFiles($bpc, $m, $name) ) {
+            $m->{log}->(5, "moveToOld($name): didn't exist before");
+            oldDirAdd($m, $name);
+            $old->set($name, {type => BPC_FTYPE_DELETED});
+        }
+        return 0;
+    }
+    if ( $a->{type} != BPC_FTYPE_DIR ) {
+        $m->{log}->(5, "moveToOld($name): type = $a->{type}, links = $a->{nlinks}");
+        oldDirAdd($m, $name) if ( $old && !$aOld );
+        if ( $a->{nlinks} > 0 ) {
+            if ( $old && !$aOld ) {
+                return 1 if ( !inodeToOld($bpc, $m, $a->{inode}, $a) );
+                $old->set($name, $a, 1);
+            }
+            linksRemoved($m, $a->{inode}, 1, $a);
+        } else {
+            $m->{DeltaNew}->update($a->{compress}, $a->{digest}, -1);
+            if ( $old && !$aOld && $old->set($name, $a, 1) ) {
+                $m->{DeltaOld}->update($a->{compress}, $a->{digest}, 1);
+            }
+        }
+        $new->delete($name);
+        return 0;
+    }
+
+    #
+    # A directory: the files on the disk are moved or removed, so write the cached attributes below it, and
+    # remove them from the cache
+    #
+    my $errCnt  = 0;
+    my $tree    = {links => {}, dirs => [$name]};
+    my $readErr = $ReadErrCnt;
+    treeInfo($bpc, $m, $name, $a->{compress}, $tree);
+    if ( $ReadErrCnt != $readErr ) {
+        $m->{log}->(0, "moveToOld($name): can't read the attributes below $pathNew");
+        return 1;
+    }
+    if ( flushTree($new, $tree->{dirs}) ) {
+        $m->{log}->(0, "moveToOld($name): can't write the attributes below $pathNew");
+        return 1;
+    }
+    if ( !$old || $aOld && $aOld->{type} != BPC_FTYPE_DIR ) {
+        #
+        # old has something else here, so this directory was created later
+        #
+        $m->{log}->(3, "moveToOld($name): deleting $pathNew");
+        BackupPC::DirOps::RmTreeQuiet($bpc, $pathNew, $a->{compress}, $m->{DeltaNew}, $new);
+        $new->delete($name);
+        return 0;
+    }
+    my $pathOld = $old->getFullMangledPath($name);
+    my $inOld   = -e $pathOld;
+    if ( !$inOld && $old->can("keepDeleted") ) {
+        if ( flushTree($old, $tree->{dirs}) ) {
+            $m->{log}->(0, "moveToOld($name): can't write the attributes below $pathOld");
+            return 1;
+        }
+        $inOld = -e $pathOld;
+    } elsif ( !$inOld ) {
+        #
+        # Older versions of BackupPC::XS forget which files were created later if the attributes are written and
+        # read again, so don't touch the cache
+        #
+        $inOld = oldDirExists($m, $name);
+    }
+    if ( !$inOld ) {
+        #
+        # Move the whole tree.  The hardlinks below it need their inodes in old too.  Write them before the
+        # tree is moved, since the contents of these files would be lost if we are killed in between.
+        #
+        my $links = $tree->{links};
+        foreach my $inode ( sort(keys(%$links)) ) {
+            next if ( inodeToOld($bpc, $m, $inode) );
+            $m->{log}->(0, "moveToOld($name): can't read inode $inode");
+            return 1;
+        }
+        if ( %$links && $old->can("flushInodes") && $old->flushInodes() ) {
+            $m->{log}->(0, "moveToOld($name): can't write the inodes");
+            return 1;
+        }
+        $m->{log}->(3, "moveToOld($name): renaming $pathNew to $pathOld");
+        (my $dir = $pathOld) =~ s{/[^/]*$}{};
+        eval { mkpath($dir, 0, 0777) } if ( !-d $dir );
+        if ( -e $pathNew && !rename($pathNew, $pathOld) ) {
+            $m->{log}->(0, "moveToOld($name): can't rename $pathNew to $pathOld ($!)");
+            return 1;
+        }
+        if (
+            -e $pathOld
+            && (   BackupPC::XS::DirOps::refCountAll($pathOld, $a->{compress}, -1, $m->{DeltaNew})
+                || BackupPC::XS::DirOps::refCountAll($pathOld, $a->{compress}, 1, $m->{DeltaOld}))
+          ) {
+            $errCnt++;
+            $bpc->RefCountRequestFsck($m->{client}, $_, "moveToOld") foreach ( $m->{numNew}, $m->{numOld} );
+        }
+        linksRemoved($m, $_, $links->{$_}) foreach ( sort(keys(%$links)) );
+    } else {
+        #
+        # old already has other entries below this directory, for example of files that were created later
+        #
+        my $all = dirAttribAll($bpc, $new, $name, $a->{compress});
+        $m->{log}->(3, "moveToOld($name): moving " . scalar(keys(%$all)) . " entries of $pathNew to $pathOld");
+        if ( keys(%$all) != $tree->{count} ) {
+            $m->{log}->(0, "moveToOld($name): can't read all the attributes below $pathNew");
+            return 1;
+        }
+        $errCnt += BackupPC::DirOps::moveToOld($bpc, $m, "$name/$_", $all->{$_}) foreach ( sort(keys(%$all)) );
+        return $errCnt if ( $errCnt );
+        if ( $new->flush(0, $name) ) {
+            $m->{log}->(0, "moveToOld($name): can't write the attributes below $pathOld");
+            return 1;
+        }
+        BackupPC::DirOps::RmTreeQuiet($bpc, $pathNew, $a->{compress}, $m->{DeltaNew}, $new);
+    }
+    if ( !$a->{noAttrib} ) {
+        oldDirAdd($m, $name)    if ( !$aOld );
+        $old->set($name, $a, 1) if ( !$aOld );
+        $new->delete($name);
+    }
+    $bpc->flushXSLibMesgs();
+    return $errCnt;
+}
+
+#
+# Remember that the previous backup got an entry in the directory of $name, and check whether there is one in $name
+# or below it.  This is only necessary with older versions of BackupPC::XS, see above.
+#
+sub oldDirAdd
+{
+    my($m, $name) = @_;
+    my $tree = $m->{oldDirs};
+
+    return if ( !$tree || $m->{AttrOld}->can("keepDeleted") );
+    my @elts = grep { $_ ne "" } split(m{/}, $name);
+    pop(@elts);
+    $tree = $tree->{$_} ||= {} foreach ( @elts );
+}
+
+sub oldDirExists
+{
+    my($m, $name) = @_;
+    my $tree = $m->{oldDirs};
+
+    foreach my $elt ( grep { $_ ne "" } split(m{/}, $name) ) {
+        $tree = $tree->{$elt} || return 0;
+    }
+    return 1;
+}
+
+#
+# Returns true if the previous backup already has files below $name
+#
+sub oldHasFiles
+{
+    my($bpc, $m, $name) = @_;
+
+    return 1 if ( $name =~ m{[^/]} ? oldDirExists($m, $name) : %{$m->{oldDirs} || {}} );
+    return dirHasFiles($bpc, $m->{AttrOld}->getFullMangledPath($name));
+}
+
+#
+# The number of errors in BackupPC::XS since the last call.  BackupPC::XS resets its counter, so programs that
+# report it at their end have to add $XSErrCnt.
+#
+sub xsErrorCnt
+{
+    my $cnt = BackupPC::XS::Lib::logErrorCntGet();
+
+    $XSErrCnt += $cnt;
+    return $cnt;
+}
+
+#
+# Write the cached attributes of a directory and everything below it, and remove them from the cache.  $dirs are
+# this directory and all the ones below it; before BackupPC::XS 0.64, flush() only handles one of them at a time.
+# Returns the number of errors.
+#
+sub flushTree
+{
+    my($attr, $dirs) = @_;
+
+    return $attr->flush(0, $dirs->[0]) if ( $attr->can("setFlushFirst") );
+    if ( @$dirs <= $FlushTreeMax ) {
+        $attr->flush(0, $_) foreach ( @$dirs );
+    } else {
+        $attr->flush(1);
+    }
+    return 0;
+}
+
+#
+# Copy an inode of the new backup to old, if it isn't there.  $a are its attributes if it's missing.  Returns 0 if
+# it can't be read.
+#
+sub inodeToOld
+{
+    my($bpc, $m, $inode, $a) = @_;
+
+    return 1 if ( $m->{AttrOld}->getInode($inode) );
+    my $aInode = $m->{AttrNew}->getInode($inode);
+    $aInode = $a if ( !$aInode && $a && (length($a->{digest}) || $a->{size} == 0) );
+    if ( !$aInode ) {
+        $m->{log}->(0, "inodeToOld: inode $inode is missing in backup $m->{numNew}");
+        return inodeIsMissing($bpc, $m, $inode);
+    }
+    $m->{AttrOld}->setInode($inode, $aInode);
+    $m->{DeltaOld}->update($aInode->{compress}, $aInode->{digest}, 1);
+    return 1;
+}
+
+#
+# Returns 1 if an inode really doesn't exist in the new backup.  Then the contents of these files are lost already.
+# A read error is something else: the attribute cache gives the same result, but the inode can still be there.
+#
+sub inodeIsMissing
+{
+    my($bpc, $m, $inode) = @_;
+    my $dir  = sprintf("%s/pc/%s/%s/inode/%02x", $bpc->TopDir(), $m->{client}, $m->{numNew}, ($inode >> 17) & 0x7f);
+    my $name = sprintf("attrib%02x", ($inode >> 10) & 0x7f);
+
+    opendir(my $dh, $dir) || return $!{ENOENT} ? 1 : 0;
+    my @files = grep { /^${name}_[\da-f]{2,}$/ } readdir($dh);
+    closedir($dh);
+    foreach my $file ( @files ) {
+        my $attr = BackupPC::XS::Attrib::new($m->{compress});
+        return 0 if ( !$attr->read($dir, $file) || grep { $_->{inode} == $inode } values(%{$attr->get() || {}}) );
+    }
+    return 1;
+}
+
+#
+# $cnt links to an inode were removed from the new backup
+#
+sub linksRemoved
+{
+    my($m, $inode, $cnt, $a) = @_;
+    my $aInode = $m->{AttrNew}->getInode($inode) || $a;
+
+    return if ( !$aInode );
+    $aInode->{nlinks} -= $cnt;
+    if ( $aInode->{nlinks} <= 0 ) {
+        $m->{AttrNew}->deleteInode($inode);
+        $m->{DeltaNew}->update($aInode->{compress}, $aInode->{digest}, -1);
+    } else {
+        $m->{AttrNew}->setInode($inode, $aInode);
+    }
+}
+
+#
+# Get the names of all directories below a directory of the new backup, and the number of links to each inode
+#
+sub treeInfo
+{
+    my($bpc, $m, $name, $compress, $tree) = @_;
+    my $all = dirAttribAll($bpc, $m->{AttrNew}, $name, $compress);
+
+    $tree->{count} = keys(%$all) if ( !defined($tree->{count}) );
+    foreach my $file ( keys(%$all) ) {
+        my $a = $all->{$file};
+        if ( $a->{type} == BPC_FTYPE_DIR ) {
+            push(@{$tree->{dirs}}, "$name/$file");
+            treeInfo($bpc, $m, "$name/$file", $compress, $tree);
+        } elsif ( $a->{nlinks} > 0 ) {
+            $tree->{links}{$a->{inode}}++;
+        }
     }
 }
 

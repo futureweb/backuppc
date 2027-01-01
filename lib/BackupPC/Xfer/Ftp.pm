@@ -707,18 +707,15 @@ sub handleSymlink
         #
         # Check if it is the same
         #
+        $a->{poolPath} = $t->{bpc}->MD52Path($a->{digest}, $a->{compress});
         my $oldLink = $t->fileReadAll($a, $f);
         if ( $oldLink eq $f->{linkname} ) {
-            logFileAction("same", $f) if ( $t->{logLevel} >= 1 );
-            $stats->{ExistFileCnt}++;
-            $stats->{ExistFileSize}     += $f->{size};
-            $stats->{ExistFileCompSize} += -s $a->{poolPath}
-              if ( -f $a->{poolPath} );
-            $same = 1;
+            $f->{digest} = $a->{digest};
+            $exists      = 1;
+            $same        = 1;
         }
     }
     if ( !$same ) {
-        $t->moveFileToOld($a, $f);
         $t->logWrite("PoolWrite->new(name = $f->{name}, compress = $t->{compress})\n", 5);
         my $poolWrite = BackupPC::XS::PoolWrite::new($t->{compress});
         $poolWrite->write(\$f->{linkname});
@@ -727,9 +724,10 @@ sub handleSymlink
         if ( $errs ) {
             $t->logFileAction("fail", $f->{name}, $f);
             $t->{xferBadFileCnt}++;
-            $stats->{errCnt} += scalar @$errs;
+            $stats->{errCnt} += ref($errs) eq 'ARRAY' ? scalar(@$errs) : 1;
             return;
         }
+        $t->moveFileToOld($a, $f);
     }
 
     #
@@ -784,11 +782,14 @@ sub handleDir
     my($poolWrite, $poolFile);
     my($localDir,  $remoteDir, %expectedFiles);
 
-    $a->{poolPath} = $bpc->MD52Path($a->{digest}, $a->{compress}) if ( length($a->{digest}) );
+    $a->{poolPath} = $bpc->MD52Path($a->{digest}, $a->{compress}) if ( $a && length($a->{digest}) );
 
     my $pathNew = $AttrNew->getFullMangledPath($f->{name});
 
-    if ( -d $pathNew ) {
+    #
+    # an empty directory without an entry doesn't belong to the backup; it's the rest of an interrupted one
+    #
+    if ( -d $pathNew && ($a ? $a->{type} == BPC_FTYPE_DIR : BackupPC::DirOps::dirHasFiles($bpc, $pathNew)) ) {
         $t->logFileAction("same", $f->{name}, $f);
         $same = 1;
     } else {
@@ -828,8 +829,8 @@ sub handleDir
                 nlinks   => 0,
                 compress => $t->{compress},
             };
-            $AttrNew->set($name, $fNew);
             $t->moveFileToOld($a, $fNew);
+            $AttrNew->set($name, $fNew);
         }
     }
 
@@ -976,16 +977,13 @@ sub handleFile
     ($exists, $digest, $outSize, $errs) = $poolWrite->close();
     $f->{digest} = $digest;
 
-    if ( $a && $a->{digest} eq $digest ) {
+    if ( $a && $a->{type} == $f->{type} && $a->{digest} eq $digest ) {
         $same = 1 if ( $a->{nlinks} == 0 );
-    }
-
-    if ( !$same ) {
-        $t->moveFileToOld($a, $f);
     }
 
     if ( !*FTP || $@ || $errs ) {
         $t->logFileAction("fail", $f->{name}, $f);
+        $t->logWrite("Can't get $f->{name}: " . ($@ || $ftp->message()) . "\n", 1);
         $t->{xferBadFileCnt}++;
         $stats->{errCnt} += ref($errs) eq 'ARRAY' ? scalar(@$errs) : 1;
         return;
@@ -996,11 +994,16 @@ sub handleFile
     #
     if ( $localSize != $f->{size} ) {
         $t->logFileAction("fail", $f->{name}, $f);
-        $t->logWrite("Size mismatch on $f->{name} ($localSize vs $f->{size})\n", 3);
+        $t->logWrite("Size mismatch on $f->{name} ($localSize vs $f->{size})\n", 1);
         $stats->{xferBadFileCnt}++;
         $stats->{errCnt}++;
         return;
     }
+
+    #
+    # now it's sure that there is a new version
+    #
+    $t->moveFileToOld($a, $f) if ( !$same );
 
     #
     # Update attribs
@@ -1063,175 +1066,19 @@ sub logFileAction
 }
 
 #
-# Move $a to old; the new file $f will replace $a
+# Move the entry $a to the previous backup; the new file $f will replace it
 #
 sub moveFileToOld
 {
     my($t, $a, $f) = @_;
-    my $AttrNew  = $t->{AttrNew};
-    my $AttrOld  = $t->{AttrOld};
-    my $DeltaNew = $t->{DeltaNew};
-    my $DeltaOld = $t->{DeltaOld};
-    my $bpc      = $t->{bpc};
 
-    if ( !$a || keys(%$a) == 0 ) {
-        #
-        # A new file will be created, so add delete attribute to old
-        #
-        if ( $AttrOld ) {
-            $AttrOld->set($f->{name}, {type => BPC_FTYPE_DELETED});
-            $t->logWrite("moveFileToOld: added $f->{name} as BPC_FTYPE_DELETED in old\n", 5);
-        }
-        return;
-    }
-    $t->logWrite("moveFileToOld: $a->{name}, $f->{name}, links = $a->{nlinks}, type = $a->{type}\n", 5);
-    if ( $a->{type} != BPC_FTYPE_DIR ) {
-        if ( $a->{nlinks} > 0 ) {
-            if ( $AttrOld ) {
-                if ( !$AttrOld->getInode($a->{inode}) ) {
-                    #
-                    # copy inode to old if it isn't already there
-                    #
-                    $AttrOld->setInode($a->{inode}, $a);
-                    $DeltaOld->update($a->{compress}, $a->{digest}, 1);
-                }
-                #
-                # copy to old - no need for refeence count update since
-                # inode is already there
-                #
-                $AttrOld->set($f->{name}, $a, 1) if ( !$AttrOld->get($f->{name}) );
-            }
-            $a->{nlinks}--;
-            if ( $a->{nlinks} <= 0 ) {
-                $AttrNew->deleteInode($a->{inode});
-                $DeltaNew->update($a->{compress}, $a->{digest}, -1);
-            } else {
-                $AttrNew->setInode($a->{inode}, $a);
-            }
-        } else {
-            $DeltaNew->update($a->{compress}, $a->{digest}, -1);
-            if ( $AttrOld && !$AttrOld->get($f->{name}) && $AttrOld->set($f->{name}, $a, 1) ) {
-                $DeltaOld->update($a->{compress}, $a->{digest}, 1);
-            }
-        }
-        $AttrNew->delete($f->{name});
-    } else {
-        if ( !$AttrOld || $AttrOld->get($f->{name}) ) {
-            #
-            # Delete the directory tree, including updating reference counts
-            #
-            my $pathNew = $AttrNew->getFullMangledPath($f->{name});
-            $t->logWrite("moveFileToOld(..., $f->{name}): deleting $pathNew\n", 3);
-            BackupPC::DirOps::RmTreeQuiet($bpc, $pathNew, $a->{compress}, $DeltaNew, $AttrNew);
-        } else {
-            #
-            # For a directory we need to move it to old, and copy
-            # any inodes that are referenced below this directory.
-            # Also update the reference counts for the moved files.
-            #
-            my $pathNew = $AttrNew->getFullMangledPath($f->{name});
-            my $pathOld = $AttrOld->getFullMangledPath($f->{name});
-            $t->logWrite("moveFileToOld(..., $f->{name}): renaming $pathNew to $pathOld\n", 5);
-            $t->pathCreate($pathOld);
-            if ( $AttrNew->flush(0, $f->{name}) ) {
-                $t->logWrite("moveFileToOld(..., $f->{name}): can't write the attributes below $pathNew\n");
-                $t->{xferErrCnt}++;
-                return;
-            }
-            if ( !rename($pathNew, $pathOld) ) {
-                $t->logWrite(sprintf(
-                    "moveFileToOld(..., %s: can't rename %s to %s ($!, %d, %d, %d)\n",
-                    $f->{name}, $pathNew, $pathOld, -e $pathNew, -e $pathOld, -d $pathOld
-                ));
-                $t->{xferErrCnt}++;
-            } else {
-                if (   BackupPC::XS::DirOps::refCountAll($pathOld, $a->{compress}, -1, $DeltaNew)
-                    || BackupPC::XS::DirOps::refCountAll($pathOld, $a->{compress}, 1, $DeltaOld) ) {
-                    $t->{xferErrCnt}++;
-                    $t->{bpc}->RefCountRequestFsck($t->{client}, $_, "ftp")
-                      foreach ( $t->{newBkupNum}, $t->{lastBkupNum} );
-                }
-                $t->copyInodes($f->{name});
-                $AttrOld->set($f->{name}, $a, 1);
-            }
-        }
-        $AttrNew->delete($f->{name});
-    }
-}
-
-sub copyInodes
-{
-    my($t, $dirName) = @_;
-    my $AttrNew  = $t->{AttrNew};
-    my $AttrOld  = $t->{AttrOld};
-    my $DeltaNew = $t->{DeltaNew};
-    my $DeltaOld = $t->{DeltaOld};
-    my $bpc      = $t->{bpc};
-
-    return if ( !defined($AttrOld) );
-
-    my $dirPath = $AttrNew->getFullMangledPath($dirName);
-
-    $t->logWrite("copyInodes: dirName = $dirName, dirPath = $dirPath\n", 4);
-
-    my $attrAll = $AttrNew->getAll($dirName);
-    $bpc->flushXSLibMesgs();
-
-    #
-    # Add non-attrib directories (ie: directories that were created
-    # to store attributes in deeper directories), since these
-    # directories may not appear in the attrib file at this level.
-    #
-    if ( defined(my $entries = BackupPC::DirOps::dirRead($bpc, $dirPath)) ) {
-        foreach my $e ( @$entries ) {
-            next if ( $e->{name} eq "."
-                || $e->{name} eq ".."
-                || $e->{name} eq "inode"
-                || !-d "$dirPath/$e->{name}" );
-            my $fileUM = $bpc->fileNameUnmangle($e->{name});
-            next if ( $attrAll && defined($attrAll->{$fileUM}) );
-            $attrAll->{$fileUM} = {
-                type     => BPC_FTYPE_DIR,
-                noAttrib => 1,
-            };
-        }
-    }
-
-    foreach my $fileUM ( keys(%$attrAll) ) {
-        next if ( $fileUM eq "." || $fileUM eq ".." );
-        my $a = $attrAll->{$fileUM};
-        if ( $a->{type} == BPC_FTYPE_DIR ) {
-            #
-            # recurse into this directory
-            #
-            $t->copyInodes("$dirName/$fileUM");
-            next;
-        }
-        $t->logWrite("copyInodes($dirName): $fileUM has inode=$a->{inode}, links = $a->{nlinks}\n", 6);
-        next if ( $a->{nlinks} == 0 );
-        #
-        # Copy the inode if it doesn't exist in old and increment the
-        # digest reference count.
-        my $aInode = $AttrNew->getInode($a->{inode});
-        if ( !defined($AttrOld->getInode($a->{inode})) ) {
-            $t->logWrite("copyInodes($dirName): $fileUM moving inode $a->{inode} to old\n", 5);
-            $AttrOld->setInode($a->{inode}, $aInode);
-            $DeltaOld->update($aInode->{compress}, $aInode->{digest}, 1);
-        }
-
-        #
-        # Also decrement the inode reference count in new.
-        #
-        $aInode->{nlinks}--;
-        if ( $aInode->{nlinks} == 0 ) {
-            $AttrNew->deleteInode($a->{inode});
-            $t->logWrite("copyInodes($dirName): $fileUM deleting inode $a->{inode} in new\n", 5);
-            $DeltaNew->update($aInode->{compress}, $aInode->{digest}, -1);
-        } else {
-            $AttrNew->setInode($a->{inode}, $aInode);
-        }
-        $bpc->flushXSLibMesgs();
-    }
+    my $m = {
+        (map { ($_ => $t->{$_}) } qw(AttrNew AttrOld DeltaNew DeltaOld client compress)),
+        numNew => $t->{newBkupNum},
+        numOld => $t->{lastBkupNum},
+        log    => sub { $t->logWrite("$_[1]\n", $_[0]) },
+    };
+    $t->{xferErrCnt} += BackupPC::DirOps::moveToOld($t->{bpc}, $m, $f->{name}, $a);
 }
 
 sub attribUpdate

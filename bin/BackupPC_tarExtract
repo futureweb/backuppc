@@ -95,6 +95,9 @@ my $ShareNameUM = $opts{s};
 my $ShareName   = $bpc->fileNameEltMangle($ShareNameUM);
 
 my $Abort = 0;
+my @ParentDirs;             # names of the parent directories of the last file
+my $DirFlushed = {};        # see dirSetFlushed()
+my $OldDirs    = {};        # see BackupPC::DirOps::oldDirAdd()
 my $AbortReason;
 
 #
@@ -136,6 +139,11 @@ for ( my $i = 0 ; $i < @Backups ; $i++ ) {
     $Inode = $Backups[$i]{inodeLast} + 1 if ( $Inode <= $Backups[$i]{inodeLast} );
 }
 my $Inode0 = $Inode;
+
+#
+# Does the new backup, which starts as a copy of the last one, already have this share?
+#
+my $ShareExisted = $AttrNew->get("/") || BackupPC::DirOps::dirHasFiles($bpc, $AttrNew->getFullMangledPath("/"));
 
 my $Inplace = $opts{P};
 if ( !$Inplace ) {
@@ -240,6 +248,17 @@ sub TarFlush
     }
 }
 
+#
+# Remove everything from a path that doesn't make a difference, like a leading "./", so that there is only one
+# name for each file
+#
+sub cleanName
+{
+    my($name) = @_;
+
+    return join("/", grep { $_ ne "" && $_ ne "." } split(m{/}, $name));
+}
+
 sub TarReadFileInfo
 {
     my($fh) = @_;
@@ -306,7 +325,7 @@ sub TarReadFileInfo
         $chksum   = oct $chksum;
         $devmajor = oct $devmajor;
         $devminor = oct $devminor;
-        $name     = "$prefix/$name" if $prefix;
+        $name     = "$prefix/$name" if ( $prefix ne "" );
         $prefix   = "";
         substr($head, 148, 8) = "        ";
 
@@ -320,7 +339,6 @@ sub TarReadFileInfo
             $longName = TarRead($fh, $size) || return;
 
             # remove trailing NULL
-            $paxHdr = {};
             $paxHdr->{path} = substr($longName, 0, $size - 1);
             TarFlush($fh, $size);
             next;
@@ -333,7 +351,7 @@ sub TarReadFileInfo
             next;
         } elsif ( $type eq "x" || $type eq "g" ) {
             my $paxStr = TarRead($fh, $size) || return;
-            $paxHdr = {};
+            $paxHdr = {} if ( $type eq "g" );
             while ( $paxStr =~ /(\d+) / ) {
                 my $setting = substr($paxStr, 0, $1);
                 $paxStr = substr($paxStr, $1);
@@ -390,9 +408,7 @@ sub TarReadFileInfo
             }
         }
 
-        $name =~ s{^\./+}{};
-        $name =~ s{/+\.?$}{};
-        $name =~ s{//+}{/}g;
+        $name = cleanName($name);
         return {
             name       => $name,
             mangleName => $bpc->fileNameMangle($name),
@@ -431,97 +447,43 @@ sub fileReadAll
 }
 
 #
-# Move $a to old; the new file $f will replace $a
+# Move the entry $a to the previous backup; the new file $f will replace it
 #
 sub moveFileToOld
 {
     my($a, $f) = @_;
 
-    if ( !$a || keys(%$a) == 0 ) {
-        #
-        # A new file will be created, so add delete attribute to old
-        #
-        if ( $AttrOld ) {
-            $AttrOld->set($f->{name}, {type => BPC_FTYPE_DELETED});
-            print("moveFileToOld: added $f->{name} as BPC_FTYPE_DELETED in old\n")
-              if ( $Conf{XferLogLevel} >= 5 );
-        }
-        return;
-    }
-    print("moveFileToOld: $a->{name}, $f->{name}, links = $a->{nlinks}, type = $a->{type}\n")
-      if ( $Conf{XferLogLevel} >= 5 );
-    if ( $a->{type} != BPC_FTYPE_DIR ) {
-        if ( $a->{nlinks} > 0 ) {
-            if ( $AttrOld ) {
-                if ( !$AttrOld->getInode($a->{inode}) ) {
-                    #
-                    # copy inode to old if it isn't already there
-                    #
-                    $AttrOld->setInode($a->{inode}, $a);
-                    $DeltaOld->update($a->{compress}, $a->{digest}, 1);
-                }
-                #
-                # copy to old - no need for refeence count update since
-                # inode is already there
-                #
-                $AttrOld->set($f->{name}, $a, 1) if ( !$AttrOld->get($f->{name}) );
-            }
-            $a->{nlinks}--;
-            if ( $a->{nlinks} <= 0 ) {
-                $AttrNew->deleteInode($a->{inode});
-                $DeltaNew->update($a->{compress}, $a->{digest}, -1);
-            } else {
-                $AttrNew->setInode($a->{inode}, $a);
-            }
-        } else {
-            $DeltaNew->update($a->{compress}, $a->{digest}, -1);
-            if ( $AttrOld && !$AttrOld->get($f->{name}) && $AttrOld->set($f->{name}, $a, 1) ) {
-                $DeltaOld->update($a->{compress}, $a->{digest}, 1);
-            }
-        }
-        $AttrNew->delete($f->{name});
-    } else {
-        if ( !$AttrOld || $AttrOld->get($f->{name}) ) {
-            #
-            # Delete the directory tree, including updating reference counts
-            #
-            my $pathNew = $AttrNew->getFullMangledPath($f->{name});
-            print("moveFileToOld(..., $f->{name}): deleting $pathNew\n")
-              if ( $Conf{XferLogLevel} >= 3 );
-            BackupPC::DirOps::RmTreeQuiet($bpc, $pathNew, $a->{compress}, $DeltaNew, $AttrNew);
-        } else {
-            #
-            # For a directory we need to move it to old, and copy
-            # any inodes that are referenced below this directory.
-            # Also update the reference counts for the moved files.
-            #
-            my $pathNew = $AttrNew->getFullMangledPath($f->{name});
-            my $pathOld = $AttrOld->getFullMangledPath($f->{name});
-            print("moveFileToOld(..., $f->{name}): renaming $pathNew to $pathOld\n")
-              if ( $Conf{XferLogLevel} >= 3 );
-            pathCreate($pathOld);
-            if ( $AttrNew->flush(0, $f->{name}) ) {
-                print("moveFileToOld(..., $f->{name}): can't write the attributes below $pathNew\n");
-                $Errors++;
-                $FatalErrors++;
-                return;
-            }
-            if ( !rename($pathNew, $pathOld) ) {
-                printf("moveFileToOld(..., %s: can't rename %s to %s ($!, %d, %d, %d)\n",
-                    $f->{name}, $pathNew, $pathOld, -e $pathNew, -e $pathOld, -d $pathOld);
-                $Errors++;
-            } else {
-                if (   BackupPC::XS::DirOps::refCountAll($pathOld, $a->{compress}, -1, $DeltaNew)
-                    || BackupPC::XS::DirOps::refCountAll($pathOld, $a->{compress}, 1, $DeltaOld) ) {
-                    $Errors++;
-                    $bpc->RefCountRequestFsck($client, $_, "tarExtract") foreach ( $newBkupNum, $lastBkupNum );
-                }
-                copyInodes($f->{name});
-                $AttrOld->set($f->{name}, $a, 1);
-            }
-        }
-        $AttrNew->delete($f->{name});
-    }
+    #
+    # If a directory is replaced by something else, parentDirs() has to check it again
+    #
+    @ParentDirs = () if ( $a && $a->{type} == BPC_FTYPE_DIR );
+
+    my $errs = BackupPC::DirOps::moveToOld(
+        $bpc,
+        {
+            AttrNew  => $AttrNew,
+            AttrOld  => $AttrOld,
+            DeltaNew => $DeltaNew,
+            DeltaOld => $DeltaOld,
+            client   => $client,
+            numNew   => $newBkupNum,
+            oldDirs  => $OldDirs,
+            numOld   => $lastBkupNum,
+            compress => $Compress,
+            log      => sub { print("$_[1]\n") if ( $Conf{XferLogLevel} >= $_[0] ); },
+        },
+        $f->{name},
+        $a
+    );
+    return if ( !$errs );
+    #
+    # Stop, since a new file would hide the one that couldn't be moved.  Only write what the previous backup has
+    # got until now.
+    #
+    $AttrOld->flush(1) if ( $AttrOld );
+    $bpc->flushXSLibMesgs();
+    print("BackupPC_tarExtract: can't move $f->{name} to the previous backup; stopping\n");
+    exit(1);
 }
 
 sub xattrEqual
@@ -536,21 +498,83 @@ sub xattrEqual
     return 1;
 }
 
+#
+# If only some files are saved (see $Conf{BackupFilesOnly}), their directories aren't in the archive.  Without
+# an entry in the attributes of the parent directory, a directory and its files are neither shown nor restored.
+#
+sub parentDirs
+{
+    my($f)   = @_;
+    my @dirs = split(m{/}, $f->{name});
+    my $name = "";
+    my $same = 1;
+
+    pop(@dirs);
+    for ( my $i = 0 ; $i < @dirs ; $i++ ) {
+        $name .= $name eq "" ? $dirs[$i] : "/$dirs[$i]";
+        #
+        # skip the directories that are the same as for the last file
+        #
+        $same = 0 if ( !defined($ParentDirs[$i]) || $ParentDirs[$i] ne $dirs[$i] );
+        next      if ( $same );
+        dirCacheNewFile($name);
+        my $a = $AttrNew->get($name);
+        next if ( $a && $a->{type} == BPC_FTYPE_DIR );
+
+        print("parentDirs: adding BPC_FTYPE_DIR attrib entry for $name\n") if ( $Conf{XferLogLevel} >= 3 );
+        my $pathNew = $AttrNew->getFullMangledPath($name);
+        my $mode    = $f->{mode} & 07777;
+        $mode = ($mode & 0666) | 0700 | ($mode & 0044) >> 2 if ( $f->{type} != BPC_FTYPE_DIR );
+        #
+        # Earlier versions didn't add these entries.  Then the files in the directory belong to the
+        # previous backup too.
+        #
+        moveFileToOld($a, {name => $name}) if ( $a || !BackupPC::DirOps::dirHasFiles($bpc, $pathNew) );
+        pathCreate($pathNew, 1);
+        $AttrNew->set($name, dirAttrib($name, $mode, $f->{uid}, $f->{gid}, $f->{mtime}));
+    }
+    @ParentDirs = @dirs;
+}
+
+#
+# Attributes of a directory that isn't in the archive
+#
+sub dirAttrib
+{
+    my($name, $mode, $uid, $gid, $mtime) = @_;
+
+    return {
+        name     => $name,
+        type     => BPC_FTYPE_DIR,
+        mode     => $mode,
+        uid      => $uid,
+        gid      => $gid,
+        size     => 0,
+        mtime    => $mtime,
+        inode    => $Inode++,
+        nlinks   => 0,
+        compress => $Compress,
+    };
+}
+
 sub TarReadFile
 {
     my($fh) = @_;
     my $f = TarReadFileInfo($fh) || return;
     my($file, $exist, $digest);
 
-    my $a    = $AttrNew->get($f->{name});
-    my $aOld = $AttrOld->get($f->{name}) if ( $AttrOld );
+    parentDirs($f);
     my $same = 0;
 
     printProgress() if ( ($FileCnt % $FileCntPeriod) == 0 );
     $FileCnt++;
 
-    $a->{poolPath} = $bpc->MD52Path($a->{digest}, $a->{compress}) if ( length($a->{digest}) );
+    #
+    # This can remove other files, so get the attributes afterwards
+    #
     dirCacheNewFile($f->{name});
+    my $a = $AttrNew->get($f->{name});
+    $a->{poolPath} = $bpc->MD52Path($a->{digest}, $a->{compress}) if ( $a && length($a->{digest}) );
     if ( $f->{type} == BPC_FTYPE_DIR ) {
         #
         # Directory
@@ -558,9 +582,9 @@ sub TarReadFile
         dirCacheNewDir($f->{name});
         my $pathNew = $AttrNew->getFullMangledPath($f->{name});
         #
-        # a directory without an entry doesn't belong to the backup; it's the rest of an interrupted one
+        # an empty directory without an entry doesn't belong to the backup; it's the rest of an interrupted one
         #
-        if ( -d $pathNew && $a && $a->{type} == BPC_FTYPE_DIR ) {
+        if ( -d $pathNew && ($a ? $a->{type} == BPC_FTYPE_DIR : BackupPC::DirOps::dirHasFiles($bpc, $pathNew)) ) {
             logFileAction("same", $f) if ( $Conf{XferLogLevel} >= 1 );
             $same = 1;
         } else {
@@ -574,38 +598,9 @@ sub TarReadFile
             moveFileToOld($a, $f);
             logFileAction("new", $f) if ( $Conf{XferLogLevel} >= 1 );
             #
-            # make sure all the parent directories exist and have directory attribs
+            # create it with all its parent directories
             #
             pathCreate($pathNew, 1);
-            my $name = $f->{name};
-            $name = "/$name" if ( $name !~ m{^/} );
-            while ( length($name) > 1 ) {
-                if ( $name =~ m{/} ) {
-                    $name =~ s{(.*)/.*}{$1}s;
-                } else {
-                    $name = "/";
-                }
-                my $a = $AttrNew->get($name);
-                last if ( defined($a) && $a->{type} == BPC_FTYPE_DIR );
-                print("TarReadFile: adding BPC_FTYPE_DIR attrib entry for $name\n")
-                  if ( $Conf{XferLogLevel} >= 3 );
-                dirCacheNewDir($name);
-                my $fNew = {
-                    name     => $name,
-                    type     => BPC_FTYPE_DIR,
-                    mode     => $f->{mode},
-                    uid      => $f->{uid},
-                    gid      => $f->{gid},
-                    xattr    => $f->{xattr},
-                    size     => 0,
-                    mtime    => $f->{mtime},
-                    inode    => $Inode++,
-                    nlinks   => 0,
-                    compress => $Compress,
-                };
-                $AttrNew->set($name, $fNew);
-                moveFileToOld($a, $fNew);
-            }
         }
     } elsif ( $f->{type} == BPC_FTYPE_FILE ) {
         #
@@ -637,7 +632,7 @@ sub TarReadFile
             $nRead += $thisRead;
         }
         ($exist, $digest) = processClose($poolWrite, $f->{size});
-        if ( $a->{digest} eq $digest ) {
+        if ( $a && $a->{type} == $f->{type} && $a->{digest} eq $digest ) {
             logFileAction("same", $f) if ( $Conf{XferLogLevel} >= 1 );
             $same = 1 if ( $a->{nlinks} == 0 );
         }
@@ -661,14 +656,18 @@ sub TarReadFile
         #
         # link targets are relative to the top-level share
         #
-        $target = $f->{linkname};
-        $target =~ s{^\./+}{};
-        $target =~ s{/+\.?$}{};
-        $target =~ s{//+}{/}g;
+        $target = cleanName($f->{linkname});
+        if ( $target eq $f->{name} ) {
+            #
+            # tar sends this if it got the same file twice
+            #
+            logFileAction("same", $f) if ( $Conf{XferLogLevel} >= 1 );
+            return 1;
+        }
         my $aTarget = $AttrNew->get($target);
 
         $aTarget->{poolPath} = $bpc->MD52Path($aTarget->{digest}, $aTarget->{compress})
-          if ( length($aTarget->{digest}) );
+          if ( $aTarget && length($aTarget->{digest}) );
         if ( $aTarget ) {
             if ( $aTarget->{nlinks} == 0 ) {
                 #
@@ -729,7 +728,7 @@ sub TarReadFile
                     # Save the old inode, since the number of links will
                     # be increased
                     #
-                    if ( $AttrOld && !$AttrOld->getInode($aTarget->{inode}) ) {
+                    if ( $AttrOld && $aTarget->{inode} < $Inode0 && !$AttrOld->getInode($aTarget->{inode}) ) {
                         $AttrOld->setInode($aTarget->{inode}, $aTarget);
                         $DeltaOld->update($aTarget->{compress}, $aTarget->{digest}, 1);
                     }
@@ -850,6 +849,7 @@ sub TarReadFile
             # we will write the new attributes below
             #
             if ( $AttrOld && !$AttrOld->get($f->{name}) ) {
+                BackupPC::DirOps::oldDirAdd({AttrOld => $AttrOld, oldDirs => $OldDirs}, $f->{name});
                 if ( $AttrOld->set($f->{name}, $a, 1) ) {
                     $DeltaOld->update($newCompress, $digest, 1);
                 }
@@ -998,19 +998,13 @@ sub exitMesg
         if ( !$AttrNew->get("/") ) {
             print("adding top-level attrib for share $ShareNameUM\n")
               if ( $Conf{XferLogLevel} >= 4 );
-            my $fNew = {
-                name     => $ShareNameUM,
-                type     => BPC_FTYPE_DIR,
-                mode     => 0775,
-                uid      => 0,
-                gid      => 0,
-                size     => 0,
-                mtime    => time(),
-                inode    => $Inode++,
-                nlinks   => 0,
-                compress => $Compress,
-            };
-            $AttrNew->set("/", $fNew);
+            if ( $AttrOld && !$ShareExisted && !$AttrOld->get("/") ) {
+                #
+                # the previous backup doesn't have this share
+                #
+                $AttrOld->set("/", {type => BPC_FTYPE_DELETED});
+            }
+            $AttrNew->set("/", dirAttrib($ShareNameUM, 0775, 0, 0, time()));
         }
 
         $FatalErrors++ if ( $AttrNew->flush(1) );
@@ -1046,7 +1040,7 @@ sub exitMesg
     my $TotalFileCnt  = $ExistFileCnt + $NewFileCnt;
     my $TotalFileSize = $ExistFileSize + $NewFileSize;
     $bpc->flushXSLibMesgs();
-    $Errors += BackupPC::XS::Lib::logErrorCntGet();
+    $Errors += BackupPC::XS::Lib::logErrorCntGet() + $BackupPC::DirOps::XSErrCnt;
     printProgress();
     print(  "Done: $Errors errors,"
           . " $ExistFileCnt filesExist, $ExistFileSize sizeExist, $ExistFileCompSize sizeExistComp,"
@@ -1084,16 +1078,67 @@ sub dirCacheNewDir
     print("dirCacheNewDir: populating dir = $dir\n")
       if ( $Conf{XferLogLevel} >= 4 );
 
-    my $all = $AttrNew->getAll($dir);
-    $bpc->flushXSLibMesgs();
+    #
+    # If the files of a directory aren't in a row in the archive, it was flushed before.  The files that are
+    # left are those that we got already.
+    #
+    $DirCache{$dir} = {};
+    my $readErr = $BackupPC::DirOps::ReadErrCnt;
+    my $all     = dirIsFlushed($dir) ? {} : BackupPC::DirOps::dirAttribAll($bpc, $AttrNew, $dir, $Compress);
+    if ( $BackupPC::DirOps::ReadErrCnt != $readErr ) {
+        print("Can't read the attributes of $dir; files that don't exist anymore can stay in the backup\n");
+        $Errors++;
+    }
     foreach my $name ( keys(%$all) ) {
-        next if ( $name eq "." || $name eq ".." );
         print("dirCacheNewDir: populating dir = $dir with $name\n")
           if ( $Conf{XferLogLevel} >= 4 );
-        $DirCache{$dir}{$name} = 1;
+        if ( $all->{$name}{noAttrib} ) {
+            #
+            # a directory of an earlier version without an entry (see parentDirs()); add it, so that its files
+            # can be found and moved to the previous backup
+            #
+            my $path = $AttrNew->getFullMangledPath("$dir/$name");
+            next if ( !BackupPC::DirOps::dirHasFiles($bpc, $path) );
+            $AttrNew->set("$dir/$name", dirAttrib($name, 0755, 0, 0, (stat($path))[9]));
+            $DirCache{$dir}{$name} = 2;
+        } else {
+            $DirCache{$dir}{$name} = 1;
+        }
     }
     dirCacheFlush($dir);
     $bpc->flushXSLibMesgs();
+}
+
+#
+# Remember that a directory was flushed.  Everything below it was flushed too, so its tree is replaced by 1.
+#
+sub dirSetFlushed
+{
+    my($dir) = @_;
+    my @elts = grep { $_ ne "" } split(m{/}, $dir);
+    my $last = pop(@elts);
+    my $tree = $DirFlushed;
+
+    return if ( !defined($last) );
+    foreach my $elt ( @elts ) {
+        $tree->{$elt} = {} if ( !defined($tree->{$elt}) );
+        $tree = $tree->{$elt};
+        return if ( !ref($tree) );
+    }
+    $tree->{$last} = 1;
+}
+
+sub dirIsFlushed
+{
+    my($dir) = @_;
+    my $tree = $DirFlushed;
+
+    foreach my $elt ( grep { $_ ne "" } split(m{/}, $dir) ) {
+        $tree = $tree->{$elt};
+        return 0 if ( !defined($tree) );
+        return 1 if ( !ref($tree) );
+    }
+    return 0;
 }
 
 #
@@ -1152,7 +1197,7 @@ sub dirCacheFlush
                   if ( $Conf{XferLogLevel} >= 5 );
                 next;
             }
-            if ( $a && $a->{inode} >= $Inode0 ) {
+            if ( $a->{inode} >= $Inode0 && $DirCache{$d}{$file} != 2 ) {
                 #
                 # shouldn't happen - but if it's a new file then
                 # don't delete it
@@ -1168,117 +1213,11 @@ sub dirCacheFlush
             $name =~ s{//+}{/}g;
             $name =~ s{^\.?/+}{};
             logFileAction("delete", {%$a, name => $name}) if ( $Conf{XferLogLevel} >= 1 );
-            if ( $a->{nlinks} > 0 ) {
-                my $aOld = $AttrOld->getInode($a->{inode}) if ( $AttrOld );
-
-                if ( !$aOld && $AttrOld ) {
-                    #
-                    # copy the inode to old
-                    #
-                    print("dirCacheFlush(): unlink($name) -> setting old inode (nlinks = $a->{nlinks})\n")
-                      if ( $Conf{XferLogLevel} >= 3 );
-                    $AttrOld->setInode($a->{inode}, $a);
-                    $DeltaOld->update($a->{compress}, $a->{digest}, 1);
-                }
-                #
-                # If this file is older than this backup, then move it
-                # to old (don't update the inode).
-                #
-                if ( $a && $a->{inode} < $Inode0 && $AttrOld && !$AttrOld->get($name) ) {
-                    print("dirCacheFlush(): unlink($name) -> setting old file (nlinks = $a->{nlinks})\n")
-                      if ( $Conf{XferLogLevel} >= 3 );
-                    $AttrOld->set($name, $a, 1);
-                }
-
-                #
-                # now reduce the number of links and update the inode;
-                # ref count is handled above.
-                #
-                $a->{nlinks}--;
-                if ( $a->{nlinks} <= 0 ) {
-                    $AttrNew->deleteInode($a->{inode});
-                    $DeltaNew->update($a->{compress}, $a->{digest}, -1);
-                } else {
-                    $AttrNew->setInode($a->{inode}, $a);
-                }
-                $AttrNew->delete($name);
-            } else {
-                moveFileToOld($a, {name => $name}) if ( $a );
-            }
+            moveFileToOld($a, {name => $name});
             $bpc->flushXSLibMesgs();
         }
         delete($DirCache{$d});
-    }
-}
-
-sub copyInodes
-{
-    my($dirName) = @_;
-
-    return if ( !defined($AttrOld) );
-
-    my $dirPath = $AttrNew->getFullMangledPath($dirName);
-
-    print("copyInodes: dirName = $dirName, dirPath = $dirPath\n") if ( $Conf{XferLogLevel} >= 4 );
-
-    my $attrAll = $AttrNew->getAll($dirName);
-    $bpc->flushXSLibMesgs();
-
-    #
-    # Add non-attrib directories (ie: directories that were created
-    # to store attributes in deeper directories), since these
-    # directories may not appear in the attrib file at this level.
-    #
-    if ( defined(my $entries = BackupPC::DirOps::dirRead($bpc, $dirPath)) ) {
-        foreach my $e ( @$entries ) {
-            next if ( $e->{name} eq "."
-                || $e->{name} eq ".."
-                || $e->{name} eq "inode"
-                || !-d "$dirPath/$e->{name}" );
-            my $fileUM = $bpc->fileNameUnmangle($e->{name});
-            next if ( $attrAll && defined($attrAll->{$fileUM}) );
-            $attrAll->{$fileUM} = {
-                type     => BPC_FTYPE_DIR,
-                noAttrib => 1,
-            };
-        }
-    }
-
-    foreach my $fileUM ( keys(%$attrAll) ) {
-        next if ( $fileUM eq "." || $fileUM eq ".." );
-        my $a = $attrAll->{$fileUM};
-        if ( $a->{type} == BPC_FTYPE_DIR ) {
-            #
-            # recurse into this directory
-            #
-            copyInodes("$dirName/$fileUM");
-            next;
-        }
-        print("copyInodes($dirName): $fileUM has inode=$a->{inode}, links = $a->{nlinks}\n")
-          if ( $Conf{XferLogLevel} >= 6 );
-        next if ( $a->{nlinks} == 0 );
-        #
-        # Copy the inode if it doesn't exist in old and increment the
-        # digest reference count.
-        my $aInode = $AttrNew->getInode($a->{inode});
-        if ( !defined($AttrOld->getInode($a->{inode})) ) {
-            print("copyInodes($dirName): $fileUM moving inode $a->{inode} to old\n") if ( $Conf{XferLogLevel} >= 5 );
-            $AttrOld->setInode($a->{inode}, $aInode);
-            $DeltaOld->update($Compress, $aInode->{digest}, 1);
-        }
-
-        #
-        # Also decrement the inode reference count in new.
-        #
-        $aInode->{nlinks}--;
-        if ( $aInode->{nlinks} == 0 ) {
-            $AttrNew->deleteInode($a->{inode});
-            print("copyInodes($dirName): $fileUM deleting inode $a->{inode} in new\n") if ( $Conf{XferLogLevel} >= 5 );
-            $DeltaNew->update($aInode->{compress}, $aInode->{digest}, -1);
-        } else {
-            $AttrNew->setInode($a->{inode}, $aInode);
-        }
-        $bpc->flushXSLibMesgs();
+        dirSetFlushed($d);
     }
 }
 
