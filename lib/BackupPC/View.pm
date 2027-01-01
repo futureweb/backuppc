@@ -146,9 +146,10 @@ sub hardLinkGet
         $attr = BackupPC::XS::Attrib::new($m->{backups}[$i]{compress});
         if ( !$attr->read($path, $file) ) {
             push(@{$m->{error}}, "Can't read attribute file $file in $path\n");
+        } else {
+            %$cache = () if ( keys(%$cache) >= 380 );
+            $cache->{"$dir/$file"} = $attr;
         }
-        %$cache = () if ( keys(%$cache) >= 380 );
-        $cache->{"$dir/$file"} = $attr;
     }
 
     #
@@ -440,6 +441,11 @@ sub dirCache
                 # A missing directory or attrib file isn't an error
                 #
                 push(@{$m->{error}}, "Can't read attribute file in $path\n");
+            } elsif ( !defined(($attr->iterate(0))[0]) && -d $path && !opendir(my $dh, $path) ) {
+                #
+                # For BackupPC::XS, a directory that can't be read has no files
+                #
+                push(@{$m->{error}}, "Can't read directory $path\n");
             } else {
                 #print(STDERR "Got attr\n");
                 my $idx = 0;

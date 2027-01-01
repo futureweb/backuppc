@@ -60,7 +60,7 @@ BEGIN {
     #
     # clear eval error variable
     #
-    my @FTPLibs = qw( Net::FTP Net::FTP::RetrHandle );
+    my @FTPLibs = qw( Net::FTP );
 
     foreach my $module ( @FTPLibs ) {
 
@@ -149,10 +149,10 @@ sub start
     }
 
     #
-    # Net::FTP::RetrHandle is necessary.
+    # Net::FTP is necessary.
     #
     if ( !$FTPLibOK ) {
-        $t->{_errStr} = "Error: FTP transfer selected but module Net::FTP::RetrHandle is not installed.";
+        $t->{_errStr} = "Error: FTP transfer selected but module Net::FTP is not installed.";
         $t->{xferErrCnt}++;
         return;
     }
@@ -271,7 +271,18 @@ sub start
             4);
         $bpc->flushXSLibMesgs();
 
-        $t->backup();
+        if ( !eval { $t->backup(); 1 } ) {
+            #
+            # Stop.  Only write what the previous backup has got until now.
+            #
+            ($t->{_errStr} = $@) =~ s/\s+$//;
+            $t->{AttrOld}->flush(1) if ( $t->{AttrOld} );
+            $bpc->flushXSLibMesgs();
+            $t->logWrite("Error: $t->{_errStr}; stopping\n", 0);
+            $t->{xferErrCnt}++;
+            $t->{xferOK} = 0;
+            return;
+        }
 
         my $errCnt = $t->{AttrNew}->flush(1) || 0;
         $bpc->flushXSLibMesgs();
@@ -326,25 +337,32 @@ sub run
     my($t) = @_;
     my $stats = $t->{stats};
 
-    my($tarErrs, $nFilesExist, $sizeExist, $sizeExistCom, $nFilesTotal, $sizeTotal);
-
-    #
-    # TODO: replace the $stats array with variables at the top level,
-    # ones returned by $getStats.  They should be identical.
-    #
-    $tarErrs      = 0;
-    $nFilesExist  = $stats->{ExistFileCnt};
-    $sizeExist    = $stats->{ExistFileSize};
-    $sizeExistCom = $stats->{ExistFileCompSize};
-    $nFilesTotal  = $stats->{TotalFileCnt};
-    $sizeTotal    = $stats->{TotalFileSize};
-
     if ( $t->{type} eq "restore" ) {
-        return ($t->{fileCnt}, $t->{byteCnt}, 0, 0);
-
-    } else {
-        return ($tarErrs, $nFilesExist, $sizeExist, $sizeExistCom, $nFilesTotal, $sizeTotal);
+        my $errStr = $t->{xferErrCnt} ? "$t->{xferErrCnt} files or directories couldn't be restored" : undef;
+        return ($t->{fileCnt}, $t->{byteCnt}, $t->{xferErrCnt}, $errStr);
     }
+    #
+    # the errors are returned by getStats()
+    #
+    return (
+        0, map({ $stats->{$_} || 0 } qw(ExistFileCnt ExistFileSize ExistFileCompSize TotalFileCnt TotalFileSize
+                                        NewFileCnt NewFileSize NewFileCompSize)),
+        $t->{Inode}
+    );
+}
+
+#
+# A file or a directory couldn't be transferred
+#
+sub fileError
+{
+    my($t, $name, $f, $mesg) = @_;
+
+    $mesg =~ s/\s+$//;
+    $t->logFileAction("fail", $name, $f);
+    $t->logWrite("Can't transfer $name: $mesg\n", 1);
+    $t->{xferErrCnt}++;
+    $t->{xferBadFileCnt}++;
 }
 
 sub restore
@@ -363,7 +381,13 @@ sub restore
 
         $t->logWrite("restore($file)\n", 4);
 
-        if ( $attr->{type} == BPC_FTYPE_DIR ) {
+        next if ( $t->viewError($file, $attr) );
+
+        if ( !$attr ) {
+
+            $t->fileError($file, {type => BPC_FTYPE_UNKNOWN}, "not in the backup");
+
+        } elsif ( $attr->{type} == BPC_FTYPE_DIR ) {
 
             $t->restoreDir($file, $attr);
 
@@ -375,11 +399,29 @@ sub restore
             #
             # can't restore any other file types
             #
-            $t->logWrite("restore($file): failed... unsupported file type $attr->{type}\n", 0);
-            $t->{xferErrCnt}++;
+            $t->fileError($file, $attr, "unsupported file type $attr->{type}");
         }
     }
     $t->{xferOK} = 1;
+    return 1;
+}
+
+#
+# If some attributes can't be read, the view can contain the files of a newer backup.  Don't restore them, since
+# they would replace the files of the client.
+#
+sub viewError
+{
+    my($t, $name, $attr) = @_;
+    my $errors = $t->{view}{error} || [];
+    my $mesg   = join("; ", splice(@$errors));
+
+    return 0 if ( $mesg eq "" );
+    #
+    # The view keeps the files of the last directory, so make sure that there is an error for the next one of them too
+    #
+    $t->{view}{dir} = undef;
+    $t->fileError($name, $attr || {type => BPC_FTYPE_UNKNOWN}, $mesg);
     return 1;
 }
 
@@ -393,6 +435,7 @@ sub restoreDir
     my $view = $t->{view};
 
     my $dirList = $view->dirAttrib($t->{bkupSrcNum}, $t->{bkupSrcShare}, $dirName);
+    return if ( $t->viewError($dirName, $dirAttr) );
 
     (my $targetPath = "$t->{shareNamePath}/$dirName") =~ s{//+}{/}g;
 
@@ -403,14 +446,12 @@ sub restoreDir
     #
     # Create the remote directory
     #
-    undef $@;
-    eval { $ftp->mkdir($targetPath, 1); };
-    if ( $@ ) {
-        $t->logFileAction("fail", $dirName, $dirAttr);
+    from_to($targetPath, "utf8", $conf->{ClientCharset}) if ( $conf->{ClientCharset} ne "" );
+    if ( !eval { $ftp->mkdir($targetPath, 1) || $ftp->cwd($targetPath) } ) {
+        $t->fileError($dirName, $dirAttr, $@ || "can't create the directory: " . $ftp->message());
         return;
-    } else {
-        $t->logFileAction("restore", $dirName, $dirAttr);
     }
+    $t->logFileAction("restore", $dirName, $dirAttr);
 
     while ( ($fileName, $fileAttr) = each %$dirList ) {
 
@@ -428,7 +469,7 @@ sub restoreDir
             #
             # can't restore any other file types
             #
-            $t->logWrite("restore($fileName): failed... unsupported file type $fileAttr->{type}\n", 0);
+            $t->fileError("$dirName/$fileName", $fileAttr, "unsupported file type $fileAttr->{type}");
         }
     }
 }
@@ -446,23 +487,19 @@ sub restoreFile
     my $tempFile = "$TopDir/pc/$t->{client}/FtpRestoreTmp$$";
     my $fout;
 
-    my $fileDest =
-      ($conf->{ClientCharset} ne "")
-      ? from_to("$t->{shareNamePath}//$fileName", "utf8", $conf->{ClientCharset})
-      : "$t->{shareNamePath}/$fileName";
+    (my $fileDest = "$t->{shareNamePath}/$fileName") =~ s{//+}{/}g;
+    from_to($fileDest, "utf8", $conf->{ClientCharset}) if ( $conf->{ClientCharset} ne "" );
 
     $t->logWrite("restoreFile($fileName) -> $fileDest\n", 4);
 
     if ( $fileAttr->{compress} ) {
         my $f = BackupPC::XS::FileZIO::open($poolFile, 0, $fileAttr->{compress});
         if ( !defined($f) ) {
-            $t->logWrite("restoreFile: Unable to open file $poolFile (during restore of $fileName)\n", 0);
-            $t->{stats}{errCnt}++;
+            $t->fileError($fileName, $fileAttr, "unable to open file $poolFile");
             return;
         }
         if ( !open($fout, ">", $tempFile) ) {
-            $t->logWrite("restoreFile: Can't create/open temp file $tempFile (during restore of $fileName)\n", 0);
-            $t->{stats}{errCnt}++;
+            $t->fileError($fileName, $fileAttr, "can't create/open temp file $tempFile: $!");
             $f->close();
             return;
         }
@@ -472,32 +509,32 @@ sub restoreFile
         while ( $f->read(\$data, 65536) > 0 ) {
             my $ret = syswrite($fout, $data);
             if ( !defined($ret) || $ret != length($data) ) {
-                $t->logWrite("restoreFile: Can't write file $tempFile ($ret, $@) (during restore of $fileName)\n", 0);
-                $t->{stats}{errCnt}++;
+                $t->fileError($fileName, $fileAttr, "can't write file $tempFile: $!");
                 $f->close();
                 close($fout);
+                unlink($tempFile);
                 return;
             }
         }
         $f->close();
         close($fout);
+        if ( -s $tempFile != $fileAttr->{size} ) {
+            $t->fileError($fileName, $fileAttr, "got " . (-s _) . " of $fileAttr->{size} bytes from $poolFile");
+            unlink($tempFile);
+            return;
+        }
     } else {
         $tempFile = $poolFile;
     }
 
-    undef $@;
-    eval {
-        if ( $ftp->put($tempFile, $fileDest) ) {
-            $t->logFileAction("restore", $fileName, $fileAttr);
-        } else {
-            $@ = 1 if ( !$@ );    # force the fail message below
-        }
-    };
-    unlink($tempFile) if ( $tempFile ne $poolFile );
-    if ( $@ ) {
-        $t->logWrite("restoreFile($fileName) failed ($@)\n", 4);
-        $t->logFileAction("fail", $fileName, $fileAttr);
+    if ( eval { $ftp->put($tempFile, $fileDest) } ) {
+        $t->logFileAction("restore", $fileName, $fileAttr);
+        $t->{fileCnt}++;
+        $t->{byteCnt} += $fileAttr->{size};
+    } else {
+        $t->fileError($fileName, $fileAttr, $@ || $ftp->message());
     }
+    unlink($tempFile) if ( $tempFile ne $poolFile );
 }
 
 #
@@ -616,7 +653,6 @@ sub remotels
         $dirContents = ($nameClient =~ /^\.?$/ || $nameClient =~ /^\/*$/) ? $ftp->dir() : $ftp->dir("$nameClient/");
     };
     if ( !defined($dirContents) ) {
-        $t->{xferErrCnt}++;
         $t->logWrite("remotels: can't retrieve remote directory contents of $name: $!\n", 1);
         return "can't retrieve remote directory contents of $name: $!";
     }
@@ -722,9 +758,7 @@ sub handleSymlink
         ($exists, $digest, $outSize, $errs) = $poolWrite->close();
         $f->{digest} = $digest;
         if ( $errs ) {
-            $t->logFileAction("fail", $f->{name}, $f);
-            $t->{xferBadFileCnt}++;
-            $stats->{errCnt} += ref($errs) eq 'ARRAY' ? scalar(@$errs) : 1;
+            $t->fileError($f->{name}, $f, "can't write to the pool");
             return;
         }
         $t->moveFileToOld($a, $f);
@@ -844,9 +878,7 @@ sub handleDir
     $remoteDir = $t->remotels($f->{name});
 
     if ( ref($remoteDir) ne 'ARRAY' ) {
-        $t->logWrite("handleDir failed: $remoteDir\n", 1);
-        $t->logFileAction("fail", $f->{name}, $f);
-        $t->{xferErrCnt}++;
+        $t->fileError($f->{name}, $f, $remoteDir);
         return;
     }
 
@@ -879,8 +911,7 @@ sub handleDir
 
         } else {
 
-            $t->logWrite("handleDir: unexpected file type $f->{type} for $f->{name})\n", 1);
-            $t->{xferBadFileCnt}++;
+            $t->fileError($f->{name}, $f, "unexpected file type $f->{type}");
 
         }
 
@@ -924,8 +955,6 @@ sub handleFile
 
     my($poolFile, $poolWrite, $data,    $localSize);
     my($exists,   $digest,    $outSize, $errs);
-    my($oldAttrib);
-    local *FTP;
 
     my $a    = $t->{AttrNew}->get($f->{name});
     my $aOld = $t->{AttrOld}->get($f->{name}) if ( $t->{AttrOld} );
@@ -954,50 +983,49 @@ sub handleFile
     #
     # TODO: convert back to local charset?
     #
-    undef $@;
-    eval { tie(*FTP, 'Net::FTP::RetrHandle', $ftp, "$f->{name}"); };
-    if ( !*FTP || $@ ) {
-        $t->logFileAction("fail", $f->{name}, $f);
-        $t->{xferBadFileCnt}++;
-        $stats->{errCnt}++;
-        return;
-    }
-
     $t->logWrite("PoolWrite->new(name = $f->{name}, compress = $t->{compress})\n", 5);
     $poolWrite = BackupPC::XS::PoolWrite::new($t->{compress});
     $localSize = 0;
 
+    my $err;
     undef $@;
     eval {
-        while ( <FTP> ) {
-            $localSize += length($_);
-            $poolWrite->write(\$_);
+        my $conn = $ftp->retr($f->{name}) or die("can't open: " . $ftp->message());
+        while ( 1 ) {
+            my $ret = $conn->read($data, 1 << 20);
+            die("read error: $!\n") if ( !defined($ret) );
+            last                    if ( $ret == 0 );
+            $localSize += length($data);
+            $poolWrite->write(\$data);
         }
+        #
+        # only the last reply of the server tells whether this is the whole file
+        #
+        $conn->close() or die("transfer failed after $localSize bytes: " . $ftp->message());
     };
+    $err = $@ if ( $@ );
     ($exists, $digest, $outSize, $errs) = $poolWrite->close();
     $f->{digest} = $digest;
 
+    #
+    # The file can be changed after the directory was listed.  But don't accept a shorter one without another check.
+    #
+    $err ||= "can't write to the pool" if ( $errs );
+    if ( !$err && $localSize < $f->{size} ) {
+        my $size = eval { $ftp->size($f->{name}) };
+        $err = "got $localSize of $f->{size} bytes" if ( !defined($size) || $size != $localSize );
+    }
+    if ( $err ) {
+        #
+        # keep the previous version
+        #
+        $t->fileError($f->{name}, $f, $err);
+        return;
+    }
+    $f->{size} = $localSize;
+
     if ( $a && $a->{type} == $f->{type} && $a->{digest} eq $digest ) {
         $same = 1 if ( $a->{nlinks} == 0 );
-    }
-
-    if ( !*FTP || $@ || $errs ) {
-        $t->logFileAction("fail", $f->{name}, $f);
-        $t->logWrite("Can't get $f->{name}: " . ($@ || $ftp->message()) . "\n", 1);
-        $t->{xferBadFileCnt}++;
-        $stats->{errCnt} += ref($errs) eq 'ARRAY' ? scalar(@$errs) : 1;
-        return;
-    }
-
-    #
-    # this should never happen
-    #
-    if ( $localSize != $f->{size} ) {
-        $t->logFileAction("fail", $f->{name}, $f);
-        $t->logWrite("Size mismatch on $f->{name} ($localSize vs $f->{size})\n", 1);
-        $stats->{xferBadFileCnt}++;
-        $stats->{errCnt}++;
-        return;
     }
 
     #
@@ -1077,8 +1105,13 @@ sub moveFileToOld
         numNew => $t->{newBkupNum},
         numOld => $t->{lastBkupNum},
         log    => sub { $t->logWrite("$_[1]\n", $_[0]) },
+        oldDirs => $t->{oldDirs} ||= {},
     };
-    $t->{xferErrCnt} += BackupPC::DirOps::moveToOld($t->{bpc}, $m, $f->{name}, $a);
+    return if ( !BackupPC::DirOps::moveToOld($t->{bpc}, $m, $f->{name}, $a) );
+    #
+    # a new file would hide the one that couldn't be moved
+    #
+    die("can't move $f->{name} to the previous backup\n");
 }
 
 sub attribUpdate
@@ -1128,6 +1161,7 @@ sub attribUpdate
             # we will write the new attributes below
             #
             if ( $AttrOld && !$AttrOld->get($f->{name}) ) {
+                BackupPC::DirOps::oldDirAdd({AttrOld => $AttrOld, oldDirs => $t->{oldDirs} ||= {}}, $f->{name});
                 if ( $AttrOld->set($f->{name}, $a, 1) ) {
                     $DeltaOld->update($newCompress, $f->{digest}, 1);
                 }
@@ -1199,8 +1233,8 @@ sub fileReadAll
     return "" if ( $a->{size} == 0 );
     my $f = BackupPC::XS::FileZIO::open($a->{poolPath}, 0, $a->{compress});
     if ( !defined($f) ) {
-        print("fileReadAll: Unable to open file $a->{poolPath} (for $f->{name})\n");
-        $t->{stats}{errCnt}++;
+        $t->logWrite("fileReadAll: Unable to open file $a->{poolPath} (for $f->{name})\n", 0);
+        $t->{xferErrCnt}++;
         return;
     }
     my $data;
