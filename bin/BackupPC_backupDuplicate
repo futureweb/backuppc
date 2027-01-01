@@ -151,6 +151,12 @@ $Backups[$newIdx]{type}     = "active" if ( $opts{a} );
 
 print("__bpc_pidStart__ $$\n") if ( !$opts{p} );
 
+#
+# BackupPC_nightly could start to count the files of the unfinished copy
+#
+mkdir("$TopDir/pc/$Host/refCnt", 0770) if ( !-d "$TopDir/pc/$Host/refCnt" );
+my $lockFd = BackupPC::XS::DirOps::lockRangeFile("$TopDir/pc/$Host/refCnt/LOCK", 0, 1, 1);
+
 createFsckFile($DestDir);
 $bpc->flushXSLibMesgs();
 
@@ -230,6 +236,7 @@ BackupPC::Storage->backupInfoWrite("$TopDir/pc/$Host", $Backups[$newIdx]{num}, $
 $ErrorCnt += BackupPC::XS::Lib::logErrorCntGet();
 $bpc->flushXSLibMesgs();
 unlink("$DestDir/refCnt/needFsck.dup") if ( $ErrorCnt == 0 );
+BackupPC::XS::DirOps::unlockRangeFile($lockFd) if ( $lockFd >= 0 );
 $ErrorCnt++ if ( system("$BinDir/BackupPC_refCountUpdate", "-h", $Host, "-o", 0, $opts{p} ? ("-p") : ()) != 0 );
 print("BackupPC_backupDuplicate: got $ErrorCnt errors and $FileErrorCnt file open errors\n");
 print("__bpc_pidEnd__ $$\n") if ( !$opts{p} );

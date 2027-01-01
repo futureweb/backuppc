@@ -51,6 +51,7 @@ use Data::Dumper;
 
 my(@Ref, $RefTotal);
 my $ErrorCnt = 0;
+my $Incomplete = 0;
 my %opts;
 
 my $EmptyMD5 = pack("H*", "d41d8cd98f00b204e9800998ecf8427e");
@@ -61,6 +62,10 @@ my $TopDir = $bpc->TopDir();
 my $BinDir = $bpc->BinDir();
 my %Conf   = $bpc->Conf();
 my $Hosts  = $bpc->HostInfoRead();
+if ( defined(my $err = $bpc->HostInfoError()) ) {
+    print("BackupPC_fsck: $err\n");
+    exit(1);
+}
 my $s      = $bpc->{storage};
 
 if ( !getopts("fns", \%opts) || @ARGV >= 1 ) {
@@ -111,7 +116,7 @@ if ( $opts{f} ) {
     #
     foreach my $host ( sort(keys(%$Hosts)) ) {
         print("BackupPC_fsck: Rebuilding count database for host $host\n");
-        $ErrorCnt++ if ( system("$BinDir/BackupPC_refCountUpdate -h $host -F -p") );
+        refCountUpdate("-h", $host, "-F", "-p");
     }
 } else {
     #
@@ -119,16 +124,24 @@ if ( $opts{f} ) {
     # (ie: process any delta files)
     #
     foreach my $host ( sort(keys(%$Hosts)) ) {
-        $ErrorCnt++ if ( system("$BinDir/BackupPC_refCountUpdate -o 0 -h $host -p") );
+        refCountUpdate("-o", 0, "-h", $host, "-p");
     }
 }
 
 CheckIfServerRunning();
 
 print("BackupPC_fsck: building main count database\n");
-$ErrorCnt++ if ( system("$BinDir/BackupPC_refCountUpdate -m -p") );
+refCountUpdate("-m", "-p");
 
 CheckIfServerRunning();
+
+if ( $Incomplete && !$opts{n} ) {
+    #
+    # Some counts can be too low, so we don't know which pool files are still needed
+    #
+    print("BackupPC_fsck: not removing any pool files because of errors\n");
+    $opts{n} = 1;
+}
 
 print("BackupPC_fsck: Calling poolCountUpdate\n");
 poolCountUpdate();
@@ -140,6 +153,19 @@ if ( $opts{s} ) {
 
 print("$0: got $ErrorCnt errors\n");
 exit($ErrorCnt ? 1 : 0);
+
+sub refCountUpdate
+{
+    my(@args) = @_;
+
+    my $status = system("$BinDir/BackupPC_refCountUpdate", @args);
+    return if ( $status == 0 );
+    $ErrorCnt++;
+    #
+    # With status 2, there are errors, but the counts are complete
+    #
+    $Incomplete = 1 if ( $status != (2 << 8) );
+}
 
 sub poolCountUpdate
 {
@@ -182,10 +208,11 @@ sub poolCountUpdate
             # delete file.
             #
             my $lockFd = BackupPC::XS::DirOps::lockRangeFile("$poolDir/LOCK", 0, 1, 1);
-            if ( -f $poolCntFile && $count->read($poolCntFile) ) {
-                print("Can't read pool count file $poolCntFile\n");
-                $dirty = 1;
+            if ( -s $poolCntFile < 5 || $count->read($poolCntFile) ) {
+                print("Can't read pool count file $poolCntFile; not removing any files from $poolDir\n");
                 $ErrorCnt++;
+                BackupPC::XS::DirOps::unlockRangeFile($lockFd);
+                next;
             }
 
             #

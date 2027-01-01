@@ -41,6 +41,7 @@ no utf8;
 use lib "/usr/local/BackupPC/lib";
 
 use Getopt::Std;
+use Errno;
 use Fcntl qw(:mode);
 use File::Path;
 use Data::Dumper;
@@ -101,6 +102,7 @@ my $TopDir = $bpc->TopDir();
 my $BinDir = $bpc->BinDir();
 my $Hosts  = $bpc->HostInfoRead();
 my @Hosts  = sort(keys(%$Hosts));
+my $HostsErr = $bpc->HostInfoError();
 
 if ( $opts{h} ne "" ) {
     if ( !defined($Hosts->{$opts{h}}) ) {
@@ -112,6 +114,12 @@ if ( $opts{h} ne "" ) {
 my %Conf      = $bpc->Conf();
 my $PoolStats = {};
 my $SkipDelStats = {};
+my $SkipClean    = {};             # parts of the pool that must not be cleaned, since counts can be too low
+my $Incomplete   = 0;
+my $DirErr       = 0;              # number of directories and files that couldn't be read
+my $PoolOk       = {};
+my $BusyRetry    = 10;             # how often and after which time busy hosts are checked again
+my $BusyWait     = 30;
 
 if ( $opts{v} ) {
     $Conf{XferLogLevel} = 8;
@@ -128,7 +136,7 @@ BackupPC::XS::Attrib::backwardCompat(0, 0);
 print("__bpc_pidStart__ $$\n") if ( !$opts{p} );
 
 if ( defined($opts{h}) ) {
-    updateHostPoolCnt($opts{h}, $opts{f}, $opts{F}, $opts{c});
+    $Incomplete = 1 if ( !updateHostPoolCnt($opts{h}, $opts{f}, $opts{F}, $opts{c}) );
 } elsif ( $opts{m} ) {
     if ( $opts{r} =~ /^(\d+)-(\d+)$/ && 0 <= $1 && $1 <= $2 && $2 <= 255 ) {
         $refCntStart = int($1 / 2);
@@ -145,6 +153,11 @@ if ( defined($opts{h}) ) {
     if ( $opts{f} || $opts{F} ) {
         updateAllHostPoolCnt($opts{f}, $opts{F});
     }
+
+    #
+    # make sure that the totals of each host are complete
+    #
+    checkAllHosts();
 
     #
     # rebuild the overall pool count database
@@ -174,22 +187,37 @@ if ( $ErrorCnt > 0 || $Conf{XferLogLevel} >= 3 )
 }
 
 print("__bpc_pidEnd__ $$\n") if ( !$opts{p} );
-exit($ErrorCnt ? 1 : 0);
+
+#
+# With an exit status of 2, there were errors, for example missing pool files, but the counts are
+# complete.  Everything else, except for 0, means that they can be too low.
+#
+exit($Incomplete || %$SkipClean ? 1 : $ErrorCnt ? 2 : 0);
 
 #
 # For a given host, either update the poolCnt files using the poolCntDelta files,
 # or if $forceFsck, completely rebuild the poolCnt files from scratch.
 #
+# While this is in progress, and after an error, there is a file needFsck.total in the
+# refCnt directory of the host.  It means that the totals of the host can be too low, so no
+# pool files must be removed.  Returns true if the totals are complete.  With $dontWait, -1 is returned if
+# another program has the lock.
+#
 sub updateHostPoolCnt
 {
-    my($host, $forceLast2Fsck, $forceFullFsck, $compareCurr) = @_;
+    my($host, $forceLast2Fsck, $forceFullFsck, $compareCurr, $dontWait) = @_;
     my $pcDir        = "$TopDir/pc/$host";
     my $refCntDir    = "$pcDir/refCnt";
     my $errorCntSave = $ErrorCnt;
-    my @fsckFiles;
-    my @Backups    = $bpc->BackupInfoRead($host);
-    my $startClock = time;
+    my $startClock   = time;
 
+    #
+    # nothing to do if there was never a backup of this host
+    #
+    my $dirErr = $DirErr;
+    if ( !fileExists($pcDir) && $DirErr == $dirErr && fileExists("$TopDir/pc") ) {
+        return 1;
+    }
     mkdir($refCntDir, 0770) if ( !-d $refCntDir );
 
     #
@@ -197,6 +225,7 @@ sub updateHostPoolCnt
     # first, so we can warn the user if we have to wait.
     #
     my $lockFd = BackupPC::XS::DirOps::lockRangeFile("$refCntDir/LOCK", 0, 1, 0);
+    return -1 if ( $lockFd < 0 && $dontWait && open(my $fh, "+<", "$refCntDir/LOCK") );
     if ( $lockFd < 0 ) {
         print("Backup running on host $host.... waiting\n");
         $lockFd = BackupPC::XS::DirOps::lockRangeFile("$refCntDir/LOCK", 0, 1, 1);
@@ -204,24 +233,188 @@ sub updateHostPoolCnt
     if ( $lockFd < 0 ) {
         print("Unable to get lock on $refCntDir/LOCK... skipping $host\n");
         $ErrorCnt++;
-        return;
+        return 0;
     }
+
+    my $ok       = 0;
+    my $requests = [];
+    my @Backups  = hostBackups($host, 1);
+    if ( $DirErr != $dirErr || !requestTotals($host, @Backups) ) {
+        #
+        # Nothing is changed yet, so all the deltas and fsck requests remain
+        #
+        $ErrorCnt++;
+    } else {
+        $ok = updateHostBackups($host, \@Backups, $forceLast2Fsck, $forceFullFsck, $requests)
+          && updateHostTotals($host, \@Backups, $compareCurr);
+    }
+    if ( $ok ) {
+        unlink("$refCntDir/$_") foreach ( @$requests, "needFsck.total" );
+    } else {
+        print("BackupPC_refCountUpdate: the total counts of host $host are not updated because of errors\n");
+    }
+
+    #
+    # Now give the lock back
+    #
+    BackupPC::XS::DirOps::unlockRangeFile($lockFd);
+    printf(
+        "BackupPC_refCountUpdate: host %s got %d errors (took %d secs)\n",
+        $host,
+        $ErrorCnt - $errorCntSave,
+        time - $startClock
+    );
+    $bpc->flushXSLibMesgs();
+    return $ok;
+}
+
+#
+# Create an empty file
+#
+sub createFile
+{
+    my($path) = @_;
+    my $fd;
+
+    return 1 if ( open($fd, ">", $path) && close($fd) );
+    print("BackupPC_refCountUpdate: can't create $path ($!)\n");
+    return 0;
+}
+
+#
+# Create needFsck.total, with the time of the oldest request of the backups, since this is important for
+# the cleaning of the pool
+#
+sub requestTotals
+{
+    my($host, @Backups) = @_;
+    my $pcDir = "$TopDir/pc/$host";
+    my $file  = "$pcDir/refCnt/needFsck.total";
+
+    return 1 if ( -e $file );
+    my $oldest = time;
+    foreach my $dir ( map({"$pcDir/$_->{num}/refCnt"} @Backups) ) {
+        next if ( !-d $dir );
+        foreach my $mtime ( map({ (stat("$dir/$_"))[9] } pendingFiles($dir)) ) {
+            $oldest = $mtime if ( $mtime > 0 && $mtime < $oldest );
+        }
+    }
+    return createFile($file) && utime($oldest, $oldest, $file);
+}
+
+#
+# The names in a directory, or an empty list after an error, which is counted in $DirErr
+#
+sub dirNames
+{
+    my($dir) = @_;
+
+    if ( opendir(my $dh, $dir) ) {
+        $! = 0;
+        my @names = readdir($dh);
+        return grep({ $_ ne "." && $_ ne ".." } @names) if ( $! == 0 );
+    }
+    print("BackupPC_refCountUpdate: can't read $dir ($!)\n");
+    $DirErr++;
+    return;
+}
+
+#
+# Returns false if a file or directory doesn't exist.  If we don't know it, for example because of
+# permissions, this is counted in $DirErr.
+#
+sub fileExists
+{
+    my($path) = @_;
+
+    return 1 if ( -e $path );
+    return 0 if ( $!{ENOENT} );
+    print("BackupPC_refCountUpdate: can't check $path ($!)\n");
+    $DirErr++;
+    return 0;
+}
+
+#
+# The backups of a host.
+#
+# If the list of backups is missing or incomplete, or if BackupPC_dump was interrupted after it
+# renamed the last backup, there are other directories with files, that have higher numbers
+# than the ones in the list.  They are counted too, so that their files aren't removed from the pool.
+#
+sub hostBackups
+{
+    my($host, $print) = @_;
+    my $pcDir   = "$TopDir/pc/$host";
+    my @Backups = $bpc->BackupInfoRead($host);
+    my $last    = -1;
+
+    if ( defined(my $err = $bpc->BackupInfoError()) ) {
+        print("BackupPC_refCountUpdate: $err\n");
+        $DirErr++;
+    }
+    foreach my $b ( @Backups ) {
+        $last = $b->{num} if ( $b->{num} > $last );
+    }
+    foreach my $num ( sort({ $a <=> $b } grep({ /^\d+$/ && $_ > $last } dirNames($pcDir))) ) {
+        my $dir = "$pcDir/$num";
+        #
+        # BackupPC 3 backups don't have a refCnt directory
+        #
+        next if ( !fileExists("$dir/refCnt") || !grep({ !/^(refCnt|backupInfo)$/ } dirNames($dir)) );
+        print(  "BackupPC_refCountUpdate: $dir isn't in the list of backups, but its files are counted"
+              . " (see BackupPC_fixupBackupSummary if this isn't corrected by the next backup)\n")
+          if ( $print );
+        my $compress = @Backups ? $Backups[-1]{compress} : $Conf{CompressLevel};
+        if ( open(my $fh, "<", "$dir/backupInfo") ) {
+            local $/;
+            $compress = $1 if ( <$fh> =~ /["']compress["']\s*=>\s*["']?(\d+)/ );
+            close($fh);
+        }
+        push(@Backups, {num => $num, version => $bpc->Version(), compress => $compress, unlisted => 1});
+    }
+    return @Backups;
+}
+
+#
+# Files in a refCnt directory that mean that the counts are not up to date
+#
+sub pendingFiles
+{
+    my($refCntDir) = @_;
+    return grep(/^(needFsck|t?poolCntDelta)/, dirNames($refCntDir));
+}
+
+#
+# Update the counts of each backup of a host.  Returns true if all of them are complete.
+#
+sub updateHostBackups
+{
+    my($host, $Backups, $forceLast2Fsck, $forceFullFsck, $requests) = @_;
+    my $pcDir     = "$TopDir/pc/$host";
+    my $refCntDir = "$pcDir/refCnt";
+    my $ok        = 1;
 
     #
     # Clean up the HOST/refCnt directory to see if an fsck is needed
     #
-    foreach my $e ( @{BackupPC::DirOps::dirRead($bpc, $refCntDir)} ) {
+    my $dirErr = $DirErr;
+    my @names  = dirNames($refCntDir);
+    if ( $DirErr != $dirErr ) {
+        $ErrorCnt++;
+        return 0;
+    }
+    foreach my $e ( map({ {name => $_} } @names) ) {
         unlink("$refCntDir/$e->{name}") if ( $e->{name} =~ /^poolCntNew/ );
         if ( $e->{name} =~ /^t?poolCntDelta/ ) {
             #
             # legacy <= 4.0.0beta3 code left poolCntDelta files in the host's refCnt
-            # directory, so remove them and do a last2Fsck
+            # directory, so do a last2Fsck.  They are removed after that.
             #
-            unlink("$refCntDir/$e->{name}");
+            push(@$requests, $e->{name});
             $forceLast2Fsck = 1;
         }
-        next if ( $e->{name} !~ /^needFsck/ );
-        unlink("$refCntDir/$e->{name}");
+        next if ( $e->{name} !~ /^needFsck/ || $e->{name} eq "needFsck.total" );
+        push(@$requests, $e->{name});
         $forceLast2Fsck = 1;
     }
 
@@ -245,27 +438,45 @@ sub updateHostPoolCnt
     # Figure out which backups to rebuild or apply to deltas
     #
     my $bkupList = [];
-    for ( my $i = 0 ; $i < @Backups ; $i++ ) {
-        my $bkupNum       = $Backups[$i]{num};
-        my $compress      = $Backups[$i]{compress};
+    my $listed   = grep({ !$_->{unlisted} } @$Backups);
+    for ( my $i = 0 ; $i < @$Backups ; $i++ ) {
+        my $bkupNum       = $Backups->[$i]{num};
+        my $compress      = $Backups->[$i]{compress};
         my $bkupRefCntDir = "$pcDir/$bkupNum/refCnt";
         my($gotFsck, $gotDelta, $gotPoolCnt, $gotNoPoolCntOk);
 
-        next if ( $Backups[$i]{version} eq "" || ($Backups[$i]{version} =~ /^[23]\./ && !-d $bkupRefCntDir) );
-
-        if ( !-d $bkupRefCntDir ) {
+        next if ( $Backups->[$i]{version} eq "" );
+        my $exists = fileExists("$pcDir/$bkupNum");
+        my $gotDir = $exists && fileExists($bkupRefCntDir);
+        if ( $DirErr != $dirErr ) {
+            $ErrorCnt++;
+            return 0;
+        }
+        next if ( $Backups->[$i]{version} =~ /^[23]\./ && !$gotDir );
+        if ( !$exists ) {
+            #
+            # it was deleted, but BackupPC_backupDelete couldn't update the list
+            #
+            print("BackupPC_refCountUpdate: backup #$bkupNum of host $host doesn't exist\n");
+            next;
+        }
+        if ( !$gotDir ) {
             print("BackupPC_refCountUpdate: doing fsck on $host #$bkupNum since $bkupRefCntDir doesn't exist\n");
             mkdir($bkupRefCntDir, 0770);
             push(@$bkupList, {bkupNum => $bkupNum, fsck => 1, compress => $compress});
             next;
         }
-        my $entries = BackupPC::DirOps::dirRead($bpc, $bkupRefCntDir);
-        foreach my $e ( @$entries ) {
+        my @names = dirNames($bkupRefCntDir);
+        if ( $DirErr != $dirErr ) {
+            $ErrorCnt++;
+            return 0;
+        }
+        foreach my $e ( map({ {name => $_} } @names) ) {
             unlink("$bkupRefCntDir/$e->{name}") if ( $e->{name} =~ /^poolCntNew/ );
-            if ( $e->{name} =~ /^needFsck/ || $e->{name} =~ /^tpoolCntDelta/ ) {
-                unlink("$bkupRefCntDir/$e->{name}");
-                $gotFsck = 1;
-            }
+            #
+            # the requests are removed by processOneHostBackup(), after the fsck is done
+            #
+            $gotFsck        = 1 if ( $e->{name} =~ /^needFsck/ || $e->{name} =~ /^tpoolCntDelta/ );
             $gotDelta       = 1 if ( $e->{name} =~ /^poolCntDelta/ );
             $gotPoolCnt     = 1 if ( $e->{name} =~ /^poolCnt\./ );
             $gotNoPoolCntOk = 1 if ( $e->{name} =~ /^noPoolCntOk/ );
@@ -280,7 +491,7 @@ sub updateHostPoolCnt
         #   2: do an fsck on the last two backups always (handled above)
         #   3: do a full fsck on all the backups (handled above)
         #
-        if ( $ConfRefCntFsck == 1 && $i == @Backups - 1 && $Backups[$i]{type} eq "full" ) {
+        if ( $ConfRefCntFsck == 1 && $i == $listed - 1 && $Backups->[$i]{type} eq "full" ) {
             print("BackupPC_refCountUpdate: doing fsck on $host #$bkupNum (full) since \$ConfRefCntFsck == 1\n");
             $gotFsck = 1;
         }
@@ -292,103 +503,134 @@ sub updateHostPoolCnt
             print("BackupPC_refCountUpdate: doing fsck on $host #$bkupNum since there are no poolCnt files\n");
             $gotFsck = 1;
         }
-        if ( $forceFullFsck || ($forceLast2Fsck && $i >= @Backups - 2) || $gotFsck ) {
+        if ( $forceFullFsck || ($forceLast2Fsck && $i >= $listed - 2) || $gotFsck ) {
             push(@$bkupList, {bkupNum => $bkupNum, fsck => 1, compress => $compress});
         } elsif ( $gotDelta ) {
             push(@$bkupList, {bkupNum => $bkupNum, fsck => 0, compress => $compress});
         }
     }
 
-    while ( (my $b = shift(@$bkupList)) ) {
-        my $errorCntSave0 = $ErrorCnt;
-        if ( processOneHostBackup($host, $b->{bkupNum}, $b->{fsck}, $b->{compress}) && !$b->{fsck} ) {
+    foreach my $b ( @$bkupList ) {
+        my $errorCntSave = $ErrorCnt;
+        next if ( processOneHostBackup($host, $b->{bkupNum}, $b->{fsck}, $b->{compress}) );
+        if ( !$b->{fsck} ) {
             print(
-                "BackupPC_refCountUpdate: given errors, redoing host $host #$b->{bkupNum} with fsck (reset errorCnt to $errorCntSave0)\n"
+                "BackupPC_refCountUpdate: given errors, redoing host $host #$b->{bkupNum} with fsck (reset errorCnt to $errorCntSave)\n"
             );
-            $ErrorCnt = $errorCntSave0;
-            unshift(@$bkupList, {bkupNum => $b->{bkupNum}, fsck => 1, compress => $b->{compress}});
+            $ErrorCnt = $errorCntSave;
+            next if ( processOneHostBackup($host, $b->{bkupNum}, 1, $b->{compress}) );
         }
+        $ok = 0;
     }
-
-    #
-    # Now add up all the per-backup counts to get the per-host totals
-    #
-    my $errorCntSave0 = $ErrorCnt;
-    print("BackupPC_refCountUpdate: computing totals for host $host\n") if ( $Conf{XferLogLevel} >= 2 );
-    my $needFsck     = updateHostRefCounts($host);
-    my $bkupRedoDone = {};
-
-    while ( $needFsck ) {
-        my $listText = join(", ", @$needFsck);
-        print(
-            "BackupPC_refCountUpdate: due to errors, doing fsck on host $host backups $listText; (reset errorCnt to $errorCntSave0)\n"
-        );
-        $ErrorCnt = $errorCntSave0;
-        foreach my $bkupNum ( @$needFsck ) {
-            next if ( $bkupRedoDone->{$bkupNum} );
-            my $compress = 1;
-            for ( my $i = 0 ; $i < @Backups ; $i++ ) {
-                next if ( $Backups[$i]{num} != $bkupNum );
-                $compress = $Backups[$i]{compress};
-                last;
-            }
-            processOneHostBackup($host, $bkupNum, 1, $compress);
-            $bkupRedoDone->{$bkupNum} = 1;
-        }
-        $needFsck = updateHostRefCounts($host);
-    }
-
-    #
-    # and rename the new count files to replace the current ones
-    #
-    renameNewCntFiles($host, $refCntDir, $compareCurr, "total");
-
-    #
-    # Now give the lock back
-    #
-    BackupPC::XS::DirOps::unlockRangeFile($lockFd);
-    printf(
-        "BackupPC_refCountUpdate: host %s got %d errors (took %d secs)\n",
-        $host,
-        $ErrorCnt - $errorCntSave,
-        time - $startClock
-    );
-    $bpc->flushXSLibMesgs();
+    return $ok;
 }
 
+#
+# Add up all the per-backup counts to get the per-host totals.  Returns true if they are
+# complete.
+#
+sub updateHostTotals
+{
+    my($host, $Backups, $compareCurr) = @_;
+    my $refCntDir = "$TopDir/pc/$host/refCnt";
+    my $redoDone  = {};
+
+    print("BackupPC_refCountUpdate: computing totals for host $host\n") if ( $Conf{XferLogLevel} >= 2 );
+    while ( 1 ) {
+        my($needFsck, $errorCnt) = updateHostRefCounts($host, $Backups);
+        if ( !@$needFsck && !$errorCnt ) {
+            #
+            # rename the new count files to replace the current ones
+            #
+            return renameNewCntFiles($host, $refCntDir, $compareCurr, "total");
+        }
+        my @redo = grep({ !$redoDone->{$_->{num}} } @$needFsck);
+        if ( !@redo ) {
+            #
+            # these errors can't be corrected by an fsck
+            #
+            $ErrorCnt += @$needFsck + $errorCnt;
+            last;
+        }
+        print(  "BackupPC_refCountUpdate: due to errors, doing fsck on host $host backups "
+              . join(", ", map({ $_->{num} } @redo))
+              . "\n");
+        my $ok = 1;
+        foreach my $b ( @redo ) {
+            $redoDone->{$b->{num}} = 1;
+            $ok = 0 if ( !processOneHostBackup($host, $b->{num}, 1, $b->{compress}) );
+        }
+        last if ( !$ok );
+    }
+    removeNewCntFiles($refCntDir);
+    return 0;
+}
+
+#
+# Update the counts of one backup.  Returns true if they are complete.  Otherwise, the current
+# counts and the fsck request remain.
+#
 sub processOneHostBackup
 {
     my($host, $bkupNum, $fsck, $compress) = @_;
     my $pcDir         = "$TopDir/pc/$host";
     my $bkupRefCntDir = "$pcDir/$bkupNum/refCnt";
-    my $errorCntSave0 = $ErrorCnt;
-    my $fd;
+    my $scanErr       = 0;
+    my $dirErr        = $DirErr;
+    my $listErr;
 
     #
-    # add a placeholder fsck request, in case we die unexpectedly
+    # These requests are done if there are no errors.  Add one before, in case we die
+    # unexpectedly.
     #
-    open($fd, ">", "$bkupRefCntDir/needFsck.refCountUpdate") && close($fd);
+    my @requests = grep(/^(needFsck|tpoolCntDelta)/, dirNames($bkupRefCntDir));
+    if ( $DirErr != $dirErr || !createFile("$bkupRefCntDir/needFsck.refCountUpdate") ) {
+        $ErrorCnt++;
+        return 0;
+    }
 
     print("BackupPC_refCountUpdate: processing host $host #$bkupNum (fsck = $fsck)\n") if ( $Conf{XferLogLevel} >= 2 );
 
     if ( $fsck ) {
-        my $entries = BackupPC::DirOps::dirRead($bpc, $bkupRefCntDir);
         #
         # Remove any delta files since we are rebuilding
         #
-        foreach my $e ( @$entries ) {
-            unlink("$bkupRefCntDir/$e->{name}") if ( $e->{name} =~ /^t?poolCntDelta/ || $e->{name} =~ /^poolCntNew/ );
+        foreach my $name ( grep(/^(t?poolCntDelta|poolCntNew)/, dirNames($bkupRefCntDir)) ) {
+            next if ( unlink("$bkupRefCntDir/$name") || $!{ENOENT} );
+            print("BackupPC_refCountUpdate: can't unlink $bkupRefCntDir/$name ($!)\n");
+            $DirErr++;
+        }
+        if ( $DirErr != $dirErr ) {
+            $ErrorCnt++;
+            return 0;
         }
         my $deltaInfo = BackupPC::XS::DeltaRefCnt::new("$pcDir/$bkupNum");
         print("__bpc_progress_state__ refCnt #$bkupNum\n") if ( !$opts{p} );
-        my($err, $inodeMax) = BackupPC::XS::DirOps::refCountAllInodeMax("$pcDir/$bkupNum", $compress, 1, $deltaInfo);
-        $ErrorCnt += $err;
-        $deltaInfo->flush();
+        my $inodeMax;
+        ($scanErr, $inodeMax) = BackupPC::XS::DirOps::refCountAllInodeMax("$pcDir/$bkupNum", $compress, 1, $deltaInfo);
+        $ErrorCnt += $scanErr;
+        my $flushErr = $deltaInfo->flush();
         $bpc->flushXSLibMesgs();
+        if ( $flushErr ) {
+            print("BackupPC_refCountUpdate: can't write the counts of host $host #$bkupNum\n");
+            $ErrorCnt++;
+            return 0;
+        }
+        if ( !checkScan("$pcDir/$bkupNum", $compress, $scanErr) ) {
+            #
+            # Try again next time.  The counts of some directories are missing, and we don't
+            # know them.
+            #
+            print("BackupPC_refCountUpdate: can't read all the directories of host $host #$bkupNum\n");
+            unlink(map({"$bkupRefCntDir/$_"} grep(/^t?poolCntDelta/, dirNames($bkupRefCntDir))));
+            $ErrorCnt++;
+            return 0;
+        }
         #
         # Update inodeLast for this backup if it is larger than what's stored in backups
         #
         my @backups = $bpc->BackupInfoRead($host);
+        $listErr = $bpc->BackupInfoError();
         for ( my $i = 0 ; $i < @backups ; $i++ ) {
             next if ( $backups[$i]{num} != $bkupNum || $backups[$i]{inodeLast} > $inodeMax );
             $inodeMax += 2;
@@ -396,13 +638,21 @@ sub processOneHostBackup
                 "BackupPC_refCountUpdate: $host #$bkupNum inodeLast set to $inodeMax (was $backups[$i]{inodeLast})\n");
             $backups[$i]{inodeLast} = $inodeMax;
             BackupPC::Storage->backupInfoWrite($pcDir, $bkupNum, $backups[$i], 1);
-            $bpc->BackupInfoWrite($host, @backups);
+            $listErr = $bpc->BackupInfoWrite($host, @backups);
             last;
+        }
+        if ( defined($listErr) ) {
+            #
+            # The counts are correct, but the request has to stay, since the next backup needs inodeLast
+            #
+            print("BackupPC_refCountUpdate: can't update inodeLast of host $host #$bkupNum: $listErr\n");
+            $ErrorCnt++;
         }
     }
     print("__bpc_progress_state__ cntUpdate #$bkupNum\n") if ( !$opts{p} );
-    updateHostDelta2Cnt($host, $bkupRefCntDir, $fsck, 0, $bkupNum);
+    my $ok = updateHostDelta2Cnt($host, $bkupRefCntDir, $fsck, 0, $bkupNum, $scanErr);
     $bpc->flushXSLibMesgs();
+    return 0 if ( !$ok );
 
     #
     # delete the noPoolCntOk if there are pool files, or create one
@@ -416,24 +666,27 @@ sub processOneHostBackup
     if ( $gotPoolCnt && $gotNoPoolCntOk ) {
         unlink("$bkupRefCntDir/noPoolCntOk");
     } elsif ( !$gotPoolCnt ) {
-        open(my $fd, ">", "$bkupRefCntDir/noPoolCntOk") && close($fd);
+        createFile("$bkupRefCntDir/noPoolCntOk");
     }
-    unlink("$bkupRefCntDir/needFsck.refCountUpdate");
-    return 1 if ( $errorCntSave0 != $ErrorCnt );
+    if ( !defined($listErr) ) {
+        unlink("$bkupRefCntDir/$_") foreach ( @requests, "needFsck.refCountUpdate" );
+    }
+    return 1;
 }
 
 #
 # Process all the per-backup ref counts to create the total ref count for the host.
-# Returns undef on success, or a listref of backup numbers that need fscks.
+# Returns a listref of backups that need an fsck, and the number of other errors.
 #
 sub updateHostRefCounts
 {
-    my($host) = @_;
-
-    my @Backups       = $bpc->BackupInfoRead($host);
+    my($host, $Backups) = @_;
     my $refCntDestDir = "$TopDir/pc/$host/refCnt";
     my $needFsck      = {};
+    my $errorCnt      = 0;
+    my $dirErr        = $DirErr;
 
+    removeNewCntFiles($refCntDestDir);
     print("__bpc_progress_state__ sumUpdate\n") if ( !$opts{p} );
     for ( my $refCntFile = 0 ; $refCntFile < 128 ; $refCntFile++ ) {
         print("__bpc_progress_fileCnt__ $refCntFile/128\n") if ( !$opts{p} && ($refCntFile & 0x7) == 0 );
@@ -441,17 +694,16 @@ sub updateHostRefCounts
             my $count = BackupPC::XS::PoolRefCnt::new();
             my $countDirty;
             my $poolCntFileNew = sprintf("%s/poolCntNew.%d.%02x", $refCntDestDir, $compress, $refCntFile * 2);
-            for ( my $i = 0 ; $i < @Backups ; $i++ ) {
-                my $bkupNum       = $Backups[$i]{num};
+            foreach my $b ( @$Backups ) {
+                my $bkupNum       = $b->{num};
                 my $refCntBkupDir = "$TopDir/pc/$host/$bkupNum/refCnt";
-                next if ( $Backups[$i]{version} eq "" || ($Backups[$i]{version} =~ /^[23]\./ && !-d $refCntBkupDir) );
+                next if ( $b->{version} eq "" );
                 my $poolCntHostFile = sprintf("%s/poolCnt.%d.%02x", $refCntBkupDir, $compress, $refCntFile * 2);
-                next if ( !-f $poolCntHostFile );
+                next if ( !fileExists($poolCntHostFile) );
 
                 my $countHost = BackupPC::XS::PoolRefCnt::new();
-                if ( $countHost->read($poolCntHostFile) ) {
-                    print("Can't open pool count file $poolCntHostFile\n");
-                    $ErrorCnt++;
+                if ( readCntFile($countHost, $poolCntHostFile) ) {
+                    $needFsck->{$bkupNum} = $b;
                     next;
                 }
 
@@ -467,8 +719,7 @@ sub updateHostRefCounts
                             $host, $poolCntHostFile, unpack("H*", $d),
                             $c, $bkupNum
                         );
-                        $needFsck->{$bkupNum}++;
-                        $ErrorCnt++;
+                        $needFsck->{$bkupNum} = $b;
                     } elsif ( $c > 0 ) {
                         $count->incr($d, $c);
                         $countDirty = 1;
@@ -477,50 +728,229 @@ sub updateHostRefCounts
             }
             if ( $countDirty && $count->write($poolCntFileNew) ) {
                 print("Can't write new host pool count file $poolCntFileNew\n");
-                $ErrorCnt++;
+                $errorCnt++;
             }
             $count = undef;
             $bpc->flushXSLibMesgs();
         }
     }
-    if ( keys(%$needFsck) ) {
-        return [sort({ $a <=> $b } keys(%$needFsck))];
-    }
+    return ([map({ $needFsck->{$_} } sort({ $a <=> $b } keys(%$needFsck)))], $errorCnt + $DirErr - $dirErr);
 }
 
 #
-# Process all the delta files in the given directory and update the poolCnt files
+# Process all the delta files in the given directory and update the poolCnt files.  Returns
+# true if the counts are complete.
 #
 sub updateHostDelta2Cnt
 {
-    my($host, $refCntDir, $forceFsck, $compareCurr, $bkupNum) = @_;
-    my $gotDeltas;
+    my($host, $refCntDir, $forceFsck, $compareCurr, $bkupNum, $scanErr) = @_;
+    my $negative = {};
+    my @deltaFiles;
 
     #
     # Read all the poolCntDelta files, and update the host's poolCnt files
     # (or overwrite them if $forceFsck)
     #
-    my $entries = BackupPC::DirOps::dirRead($bpc, $refCntDir);
-    foreach my $e ( @$entries ) {
-        unlink("$refCntDir/$e->{name}") if ( $e->{name} =~ /^poolCntNew/ );
-    }
-    foreach my $e ( @$entries ) {
-        next if ( $e->{name} !~ /^poolCntDelta/ );
-        my $deltaFileName = "$refCntDir/$e->{name}";
+    my $dirErr = $DirErr;
+    removeNewCntFiles($refCntDir);
+    foreach my $name ( grep(/^poolCntDelta/, dirNames($refCntDir)) ) {
+        my $deltaFileName = "$refCntDir/$name";
         my $compress      = 1;
         $compress = $1 if ( $deltaFileName =~ m{/poolCntDelta_(\d)_} );
-        $gotDeltas++;
-        updateHostPoolOneDelta2Cnt($host, $refCntDir, $deltaFileName, !$forceFsck, $compress, $bkupNum);
+        push(@deltaFiles, $deltaFileName);
+        if (
+            updateHostPoolOneDelta2Cnt($host, $refCntDir, $deltaFileName, !$forceFsck, $compress, $bkupNum, $negative) )
+        {
+            #
+            # with an fsck, they are large, and not needed anymore even if there is an error
+            #
+            unlink($deltaFileName) if ( $forceFsck );
+            next;
+        }
+        removeNewCntFiles($refCntDir);
+        return 0;
     }
-    renameNewCntFiles($host, $refCntDir, $compareCurr, "#$bkupNum") if ( $gotDeltas );
+    #
+    # A count can be negative until all the deltas are applied, but not after that
+    #
+    foreach my $poolCntFileNew ( sort(keys(%$negative)) ) {
+        my $count = BackupPC::XS::PoolRefCnt::new();
+        my($d, $c);
+        my $idx = 0;
+        my $ok  = !readCntFile($count, $poolCntFileNew);
+        while ( $ok ) {
+            ($d, $c, $idx) = $count->iterate($idx);
+            last if ( !defined($d) );
+            next if ( $c >= 0 );
+            printf("BackupPC_refCountUpdate: got a negative count for %s; redoing #%d\n", unpack("H*", $d), $bkupNum);
+            $ok = 0;
+        }
+        next if ( $ok );
+        $ErrorCnt++;
+        removeNewCntFiles($refCntDir);
+        return 0;
+    }
+    if ( $scanErr && !keepHigherCounts($refCntDir) ) {
+        print(  "BackupPC_refCountUpdate: host $host #$bkupNum has damaged directories, and its current counts can't be"
+              . " read either, so they can be too low\n");
+        $ErrorCnt++;
+        removeNewCntFiles($refCntDir);
+        return 0;
+    }
+    if ( $DirErr != $dirErr ) {
+        $ErrorCnt++;
+        return 0;
+    }
+    return 1 if ( !@deltaFiles && !$forceFsck );
+    return 0 if ( !renameNewCntFiles($host, $refCntDir, $compareCurr, "#$bkupNum") );
+    foreach my $deltaFileName ( @deltaFiles ) {
+        if ( unlink($deltaFileName) != 1 && !$!{ENOENT} ) {
+            print("BackupPC_refCountUpdate: can't unlink $deltaFileName ($!)\n");
+            $ErrorCnt++;
+            return 0;
+        }
+    }
+    return 1;
 }
 
 #
-# Rename all the new pool files, replacing the old ones
+# Check whether refCountAllInodeMax() got everything from a backup, except for attrib files that
+# are lost.
+#
+# It only returns the number of attrib files that it couldn't read, but not that it can't read
+# a directory.  After errors, try to read each attrib file again.  If its pool file is missing or
+# damaged, it is lost, and nothing can be restored with it.  But if there is another reason, or if
+# it can be read now, the scan has to be repeated.
+#
+sub checkScan
+{
+    my($bkupDir, $compress, $scanErr) = @_;
+    my $dirErr = $DirErr;
+    my @dirs   = ($bkupDir);
+
+    while ( defined(my $dir = pop(@dirs)) ) {
+        foreach my $name ( dirNames($dir) ) {
+            if ( !lstat("$dir/$name") ) {
+                next if ( $!{ENOENT} );
+                print("BackupPC_refCountUpdate: can't check $dir/$name ($!)\n");
+                return 0;
+            } elsif ( -d _ ) {
+                push(@dirs, "$dir/$name");
+            } elsif ( $name =~ /^attrib/ && $scanErr ) {
+                my $attr = BackupPC::XS::Attrib::new($compress);
+                next     if ( $attr->read($dir, $name) );
+                return 0 if ( !attribIsLost($dir, $name, $compress) );
+                $scanErr--;
+            }
+        }
+        return 0 if ( $DirErr != $dirErr );
+    }
+    return $scanErr <= 0;
+}
+
+#
+# Returns true if an attrib file is damaged or doesn't exist in the pool, and false if it can't be
+# read for another reason
+#
+sub attribIsLost
+{
+    my($dir, $name, $compress) = @_;
+    my $file = "$dir/$name";
+    my($fh, $buf);
+
+    if ( $name =~ /_([\da-f]{32,})$/ ) {
+        my $poolDir = $compress ? $bpc->{CPoolDir} : $bpc->{PoolDir};
+        #
+        # a missing file only tells something if the pool is there
+        #
+        $PoolOk->{$poolDir} ||= grep(/^[\da-f][\da-f]$/, dirNames($poolDir));
+        return 0 if ( !$PoolOk->{$poolDir} );
+        $file = $bpc->MD52Path(pack("H*", $1), $compress);
+    }
+    if ( open($fh, "<", $file) ) {
+        my $n;
+        1 while ( $n = sysread($fh, $buf, 1 << 20) );
+        #
+        # it is damaged if it can be read, but not its contents
+        #
+        return !BackupPC::XS::Attrib::new($compress)->read($dir, $name) if ( defined($n) );
+    } elsif ( $!{ENOENT} ) {
+        return 1;
+    }
+    print("BackupPC_refCountUpdate: can't read $file ($!)\n");
+    return 0;
+}
+
+#
+# If some attrib files of a backup are lost, the new counts are too low.  For each pool
+# file, use the higher one of the new and the current count.  So new files are counted, and
+# no count is lost.  Returns false if the current counts can't be read.
+#
+sub keepHigherCounts
+{
+    my($refCntDir) = @_;
+    my $dirErr = $DirErr;
+
+    for ( my $refCntFile = 0 ; $refCntFile < 128 ; $refCntFile++ ) {
+        for ( my $compress = 0 ; $compress < 2 ; $compress++ ) {
+            my $poolCntFileNew = sprintf("%s/poolCntNew.%d.%02x", $refCntDir, $compress, $refCntFile * 2);
+            my $poolCntFileCur = sprintf("%s/poolCnt.%d.%02x",    $refCntDir, $compress, $refCntFile * 2);
+            my $countNew       = BackupPC::XS::PoolRefCnt::new();
+            my $count          = BackupPC::XS::PoolRefCnt::new();
+            my($d, $c, $dirty);
+            my $idx = 0;
+
+            next if ( !fileExists($poolCntFileCur) );
+            return 0
+              if ( readCntFile($count, $poolCntFileCur)
+                || fileExists($poolCntFileNew) && readCntFile($countNew, $poolCntFileNew) );
+            while ( 1 ) {
+                ($d, $c, $idx) = $count->iterate($idx);
+                last if ( !defined($d) );
+                my $cNew = $countNew->get($d) || 0;
+                next if ( $c <= $cNew );
+                $countNew->incr($d, $c - $cNew);
+                $dirty = 1;
+            }
+            return 0 if ( $dirty && $countNew->write($poolCntFileNew) );
+        }
+    }
+    return $DirErr == $dirErr;
+}
+
+#
+# Read a file with reference counts.  Returns 0 on success.
+#
+# An empty file, for example after a power failure or if the disk was full, is an error:
+# the shortest file contains a magic number (4 bytes) and the number of entries.
+#
+sub readCntFile
+{
+    my($count, $fileName) = @_;
+
+    return 0 if ( -s $fileName >= 5 && !$count->read($fileName) );
+    print("BackupPC_refCountUpdate: can't read pool count file $fileName\n");
+    return -1;
+}
+
+#
+# Remove all the new pool files, which keeps the current ones
+#
+sub removeNewCntFiles
+{
+    my($refCntDir) = @_;
+
+    unlink("$refCntDir/$_") foreach ( grep(/^poolCntNew/, dirNames($refCntDir)) );
+}
+
+#
+# Rename all the new pool files, replacing the old ones.  Returns true on success.
 #
 sub renameNewCntFiles
 {
     my($host, $refCntDir, $compareCurr, $statusText) = @_;
+    my $ok     = 1;
+    my $dirErr = $DirErr;
 
     print("__bpc_progress_state__ rename $statusText\n") if ( !$opts{p} );
     for ( my $refCntFile = 0 ; $refCntFile < 128 ; $refCntFile++ ) {
@@ -530,34 +960,40 @@ sub renameNewCntFiles
             if ( $compareCurr ) {
                 $ErrorCnt += poolCountHostNewCompare($host, $compress, $poolCntFileCur, $poolCntFileNew);
             }
-            if ( -f $poolCntFileNew ) {
+            my $isNew = fileExists($poolCntFileNew);
+            if ( $DirErr != $dirErr ) {
+                $ErrorCnt++;
+                return 0;
+            }
+            if ( $isNew ) {
                 if ( !rename($poolCntFileNew, $poolCntFileCur) ) {
                     print("BackupPC_refCountUpdate: can't rename $poolCntFileNew to $poolCntFileCur ($!)\n");
                     unlink($poolCntFileNew);
                     $ErrorCnt++;
-                    next;
+                    $ok = 0;
                 }
-            } elsif ( -f $poolCntFileCur && !unlink($poolCntFileCur) ) {
+            } elsif ( !unlink($poolCntFileCur) && !$!{ENOENT} ) {
                 print("BackupPC_refCountUpdate: can't unlink $poolCntFileCur ($!)\n");
                 $ErrorCnt++;
-                next;
+                $ok = 0;
             }
         }
     }
+    return $ok;
 }
 
 #
-# Apply a single pool delta file to the host's new count database.
+# Apply a single pool delta file to the host's new count database.  Returns true on success.  New count files
+# with negative counts are added to $negative.
 #
 sub updateHostPoolOneDelta2Cnt
 {
-    my($host, $refCntDir, $deltaFileName, $accumCurr, $compress, $bkupNum) = @_;
+    my($host, $refCntDir, $deltaFileName, $accumCurr, $compress, $bkupNum, $negative) = @_;
 
     my $count = BackupPC::XS::PoolRefCnt::new();
-    if ( $count->read($deltaFileName) ) {
-        print("BackupPC_refCountUpdate: can't read pool count delta file $deltaFileName\n");
+    if ( readCntFile($count, $deltaFileName) ) {
         $ErrorCnt++;
-        return;
+        return 0;
     }
     my($delta, $d, $c, $entryCnt);
     my $idx = 0;
@@ -574,56 +1010,49 @@ sub updateHostPoolOneDelta2Cnt
     for ( my $refCntFile = 0 ; $refCntFile < 128 ; $refCntFile++ ) {
         my $poolCntFileNew = sprintf("%s/poolCntNew.%d.%02x", $refCntDir, $compress, $refCntFile * 2);
         my $poolCntFileCur = sprintf("%s/poolCnt.%d.%02x",    $refCntDir, $compress, $refCntFile * 2);
+        my $dirErr         = $DirErr;
+        my $isNew          = fileExists($poolCntFileNew);
+        my $isCur          = fileExists($poolCntFileCur);
+        if ( $DirErr != $dirErr ) {
+            $ErrorCnt++;
+            return 0;
+        }
         if ( !defined($delta->[$refCntFile]) || !%{$delta->[$refCntFile]} ) {
-            next if ( -f $poolCntFileNew || !-f $poolCntFileCur );
+            next if ( $isNew || !$isCur );
         }
         #
         # Read the existing count
         #
         my $count = BackupPC::XS::PoolRefCnt::new();
-        if ( -f $poolCntFileNew ) {
-            if ( $count->read($poolCntFileNew) ) {
-                print("BackupPC_refCountUpdate: can't open new pool count file $poolCntFileNew\n");
+        if ( $isNew ) {
+            if ( readCntFile($count, $poolCntFileNew) ) {
                 $ErrorCnt++;
-                next;
+                return 0;
             }
         } else {
             #
             # Read in the existing counts if we are accumulating.
             #
-            if ( $accumCurr && -f $poolCntFileCur && $count->read($poolCntFileCur) ) {
-                print("BackupPC_refCountUpdate: can't open cur pool count file $poolCntFileCur\n");
+            if ( $accumCurr && $isCur && readCntFile($count, $poolCntFileCur) ) {
                 $ErrorCnt++;
-                next;
+                return 0;
             }
         }
         #
-        # Apply the deltas and write the file back; it's an error for any count to
-        # be negative.  Remove zero counts.
+        # Apply the deltas and write the file back.  Remove zero counts.
         #
         foreach my $d ( keys(%{$delta->[$refCntFile]}) ) {
             my $c = $count->incr($d, $delta->[$refCntFile]{$d});
-            $count->delete($d) if ( $c == 0 );
-            next               if ( $c >= 0 );
-            printf(
-                "BackupPC_refCountUpdate: got a negative count for %s processing %s; redoing #%d\n",
-                unpack("H*", $d),
-                $deltaFileName, $bkupNum
-            );
-            $ErrorCnt++;
-            last;
+            $count->delete($d)               if ( $c == 0 );
+            $negative->{$poolCntFileNew} = 1 if ( $c < 0 );
         }
         if ( $count->write($poolCntFileNew) ) {
             print("BackupPC_refCountUpdate: can't write new pool count file $poolCntFileNew\n");
             $ErrorCnt++;
-            next;
+            return 0;
         }
     }
-    $delta = {};
-    if ( unlink($deltaFileName) != 1 ) {
-        print("BackupPC_refCountUpdate: can't unlink $deltaFileName ($!)\n");
-        $ErrorCnt++;
-    }
+    return 1;
 }
 
 #
@@ -639,12 +1068,10 @@ sub poolCountHostNewCompare
     my $countNew = BackupPC::XS::PoolRefCnt::new();
     my $count    = BackupPC::XS::PoolRefCnt::new();
 
-    if ( -f $poolCntFileNew && $countNew->read($poolCntFileNew) ) {
-        print("BackupPC_refCountUpdate: can't open new pool count file $poolCntFileNew\n");
+    if ( -f $poolCntFileNew && readCntFile($countNew, $poolCntFileNew) ) {
         $errorCnt++;
     }
-    if ( -f $poolCntFileCur && $count->read($poolCntFileCur) ) {
-        print("BackupPC_refCountUpdate: can't open current pool count file $poolCntFileCur\n");
+    if ( -f $poolCntFileCur && readCntFile($count, $poolCntFileCur) ) {
         $errorCnt++;
     }
 
@@ -696,8 +1123,146 @@ sub updateAllHostPoolCnt
     my($forceLast2Fsck, $forceFullFsck) = @_;
 
     foreach my $host ( @Hosts ) {
-        updateHostPoolCnt($host, $forceLast2Fsck, $forceFullFsck, 0);
+        next if ( updateHostPoolCnt($host, $forceLast2Fsck, $forceFullFsck, 0) );
+        $SkipClean->{all} = 1;
     }
+}
+
+#
+# If the totals of a host are too low, pool files that are still needed would be removed.  This
+# is the case if an update had errors or was interrupted, or if a backup was interrupted and
+# there was no other backup since then.  Update these hosts now.  If this isn't possible,
+# don't remove any pool files.
+#
+sub checkAllHosts
+{
+    if ( defined($HostsErr) || !@Hosts && -z $bpc->ConfDir() . "/hosts" ) {
+        #
+        # the hosts file is missing, empty or can't be read
+        #
+        print(  "BackupPC_refCountUpdate: "
+              . (defined($HostsErr) ? $HostsErr : "there are no hosts")
+              . "; not removing any pool files\n");
+        $SkipClean->{all} = 1;
+        $ErrorCnt++;
+    }
+    if ( !-d "$TopDir/pc" || @Hosts && !grep({ -e "$TopDir/pc/$_" } @Hosts) ) {
+        #
+        # for example if a file system isn't mounted
+        #
+        print("BackupPC_refCountUpdate: there are no backups in $TopDir/pc; not removing any pool files\n");
+        $SkipClean->{all} = 1;
+    }
+
+    my $lastClean = lastCleanTime();
+    my @busy      = @Hosts;
+    for ( my $try = 0 ; @busy ; $try++ ) {
+        #
+        # A host can be busy just for a moment, for example if it doesn't answer, or if its old backups are
+        # expired.  So try these ones again later.
+        #
+        sleep($BusyWait) if ( $try > 0 );
+        my @hosts = @busy;
+        @busy = ();
+        foreach my $host ( @hosts ) {
+            my $status = checkHost($host, $lastClean);
+            next if ( $status > 0 );
+            if ( $status < 0 && $try < $BusyRetry ) {
+                push(@busy, $host);
+                next;
+            }
+            print("BackupPC_refCountUpdate: the counts of host $host are incomplete; not removing any pool files\n");
+            $SkipClean->{all} = 1;
+        }
+    }
+}
+
+#
+# Update the counts of a host if they are not up to date.  Returns 1 if the pool can be cleaned, 0 if not,
+# or -1 if this isn't possible since another program works on this host.
+#
+sub checkHost
+{
+    my($host, $lastClean) = @_;
+    my $pcDir  = "$TopDir/pc/$host";
+    my $dirErr = $DirErr;
+    my($ok, @pending);
+
+    return 1 if ( !fileExists($pcDir) && $DirErr == $dirErr );
+    foreach my $b ( hostBackups($host) ) {
+        my $dir = "$pcDir/$b->{num}/refCnt";
+        next if ( $b->{version} eq "" || !fileExists($dir) );
+        push(@pending, map({"$dir/$_"} pendingFiles($dir)));
+    }
+    #
+    # Check the totals last.  If another BackupPC_refCountUpdate does the requests of a backup, it
+    # creates needFsck.total before it removes them.
+    #
+    push(@pending, map({"$pcDir/refCnt/$_"} pendingFiles("$pcDir/refCnt"))) if ( fileExists("$pcDir/refCnt") );
+    return 1                                                                if ( !@pending && $DirErr == $dirErr );
+
+    if ( hostLock($host) ) {
+        print("BackupPC_refCountUpdate: updating host $host, since its counts are incomplete\n");
+        #
+        # only what is pending, without the additional fsck of $Conf{RefCntFsck}
+        #
+        local $opts{o} = 0;
+        $ok = updateHostPoolCnt($host, 0, 0, 0, 1);
+        hostUnlock($host);
+        return $ok ? 1 : 0 if ( $ok >= 0 );
+    }
+    #
+    # A backup is running, or its counts are just updated.  Its files are new, or an unused file
+    # was marked as used.  It takes two runs to mark and remove such a file, so only the first
+    # one after a request is allowed.
+    #
+    return $DirErr == $dirErr && !grep({ -e $_ && (stat(_))[9] <= $lastClean } @pending) ? 1 : -1;
+}
+
+#
+# When the last cleaning of this part of the pool was finished.  It sets the time of the LOCK files.
+#
+sub lastCleanTime
+{
+    my $last = 0;
+
+    foreach my $poolDir ( $bpc->{PoolDir}, $bpc->{CPoolDir} ) {
+        for ( my $refCntFile = $refCntStart ; $refCntFile <= $refCntEnd ; $refCntFile++ ) {
+            my $mtime = (stat(sprintf("%s/%02x/LOCK", $poolDir, $refCntFile * 2)))[9];
+            $last = $mtime if ( $last < $mtime );
+        }
+    }
+    return $last;
+}
+
+#
+# Ask the server to keep other programs from changing the backups of a host.  Returns false if
+# one is already running.  If the server isn't running, there are no other programs.
+#
+sub hostLock
+{
+    my($host) = @_;
+
+    $bpc->ServerDisconnect();
+    if ( defined(my $err = $bpc->ServerConnect($Conf{ServerHost}, 0)) ) {
+        #
+        # only if the server isn't running
+        #
+        foreach my $errno ( Errno::ENOENT, Errno::ECONNREFUSED ) {
+            local $! = $errno;
+            return 1 if ( $err =~ /\Q$!\E$/ );
+        }
+        print("BackupPC_refCountUpdate: $err\n");
+        return 0;
+    }
+    return 1 if ( $bpc->ServerMesg("hostMutex " . $bpc->uriEsc($host) . " -1 BackupPC_refCountUpdate") =~ /^ok/ );
+    $bpc->ServerDisconnect();
+    return 0;
+}
+
+sub hostUnlock
+{
+    $bpc->ServerDisconnect();
 }
 
 #
@@ -706,8 +1271,6 @@ sub updateAllHostPoolCnt
 #
 sub updateTotalRefCnt
 {
-    return if ( $ErrorCnt );
-
     print("__bpc_progress_state__ refCnt pool\n") if ( !$opts{p} );
     for ( my $compress = 0 ; $compress < 2 ; $compress++ ) {
         my $poolName = $compress ? "cpool4" : "pool4";
@@ -717,7 +1280,11 @@ sub updateTotalRefCnt
             #
             print("__bpc_progress_fileCnt__ cntUpdate $refCntFile/$refCntEnd\n") if ( !$opts{p} );
             my $poolDir = sprintf("%s/%02x", $compress ? $bpc->{CPoolDir} : $bpc->{PoolDir}, $refCntFile * 2);
-            next if ( !-d $poolDir );
+            my $dirErr  = $DirErr;
+            if ( !fileExists($poolDir) ) {
+                $SkipClean->{"$compress.$refCntFile"} = 1 if ( $DirErr != $dirErr );
+                next;
+            }
             $PoolStats->{$poolName}[$refCntFile]{dirCnt}++;
             my $entries = BackupPC::DirOps::dirRead($bpc, $poolDir);
             foreach my $e ( @$entries ) {
@@ -733,12 +1300,15 @@ sub updateTotalRefCnt
             my $countCopy   = BackupPC::XS::PoolRefCnt::new();
             my $countCurr   = BackupPC::XS::PoolRefCnt::new();
 
-            $countCurr->read($poolCntFile) if ( -f $poolCntFile );
+            readCntFile($countCurr, $poolCntFile) if ( -f $poolCntFile );
             foreach my $host ( @Hosts ) {
                 my $refCntDir   = "$TopDir/pc/$host/refCnt";
                 my $hostCntFile = sprintf("%s/poolCnt.%d.%02x", $refCntDir, $compress, $refCntFile * 2);
                 my $countHost   = BackupPC::XS::PoolRefCnt::new();
-                $countHost->read($hostCntFile) if ( -f $hostCntFile );
+                my $dirErr      = $DirErr;
+                if ( fileExists($hostCntFile) ? readCntFile($countHost, $hostCntFile) : $DirErr != $dirErr ) {
+                    hostCntError($host, $compress, $refCntFile);
+                }
                 my($d, $c);
                 my $idx = 0;
 
@@ -749,7 +1319,8 @@ sub updateTotalRefCnt
                     if ( $c < 0 ) {
                         printf("BackupPC_refCountUpdate: host %s (%s) digest %s has negative count (%d)\n",
                             $host, $hostCntFile, unpack("H*", $d), $c);
-                        $ErrorCnt++;
+                        hostCntError($host, $compress, $refCntFile);
+                        next;
                     }
                     if ( !defined($countCurr->get($d)) ) {
                         #
@@ -938,16 +1509,34 @@ sub updateTotalRefCnt
                 print("BackupPC_refCountUpdate: can't write new pool count file $poolCntFile.$$\n");
                 unlink("$poolCntFile.$$");
                 $ErrorCnt++;
-                return;
+                $SkipClean->{"$compress.$refCntFile"} = 1;
             } elsif ( !rename("$poolCntFile.$$", $poolCntFile) ) {
                 print("BackupPC_refCountUpdate: can't rename $poolCntFile.$$ to $poolCntFile ($!)\n");
                 unlink("$poolCntFile.$$");
                 $ErrorCnt++;
-                return;
+                $SkipClean->{"$compress.$refCntFile"} = 1;
             }
             $bpc->flushXSLibMesgs();
         }
     }
+}
+
+#
+# A count file of a host is damaged.  Don't clean the matching part of the pool, and request an
+# update, which is done in the next night.
+#
+sub hostCntError
+{
+    my($host, $compress, $refCntFile) = @_;
+
+    $ErrorCnt++;
+    printf(
+        "BackupPC_refCountUpdate: not removing any files from %s/%02x because of host %s\n",
+        $compress ? $bpc->{CPoolDir} : $bpc->{PoolDir},
+        $refCntFile * 2, $host
+    );
+    $SkipClean->{"$compress.$refCntFile"} = 1;
+    requestTotals($host);
 }
 
 sub cleanPoolFiles
@@ -966,17 +1555,17 @@ sub cleanPoolFiles
             # Grab a lock to make sure BackupPC_dump won't unmark and use a pending
             # delete file.
             #
+            my $skip   = $SkipClean->{all} || $SkipClean->{"$compress.$refCntFile"};
             my $lockFd = BackupPC::XS::DirOps::lockRangeFile("$poolDir/LOCK", 0, 1, 1);
-            if ( -f $poolCntFile && $count->read($poolCntFile) ) {
-                print("BackupPC_refCountUpdate: can't read pool count file $poolCntFile\n");
-                $dirty = 1;
+            if ( !$skip && -f $poolCntFile && readCntFile($count, $poolCntFile) ) {
                 $ErrorCnt++;
+                $skip = 1;
             }
 
             my($digest, $cnt);
             my $idx      = 0;
             my $minMtime = time() - 7 * 24 * 3600;
-            while ( 1 ) {
+            while ( !$skip ) {
                 ($digest, $cnt, $idx) = $count->iterate($idx);
                 last if ( !defined($digest) );
                 next if ( $cnt > 0 );
@@ -1065,6 +1654,7 @@ sub cleanPoolFiles
                     $ErrorCnt++;
                 }
             }
+            utime(undef, undef, "$poolDir/LOCK") if ( !$skip );
             BackupPC::XS::DirOps::unlockRangeFile($lockFd);
             if ( $opts{s} ) {
                 statsPrintSingle($poolName, $refCntFile);

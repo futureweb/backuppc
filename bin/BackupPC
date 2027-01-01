@@ -542,13 +542,13 @@ sub Main_TryToRun_nightly
                 }
             }
         }
+        #
+        # each job needs at least one of the count files, which cover two of the parts 0..255
+        #
+        my $nJobs = $Conf{MaxBackupPCNightlyJobs};
+        $nJobs = ($end - $start) * 8 if ( $nJobs > ($end - $start) * 8 );
         print(LOG $bpc->timeStamp,
-            sprintf(
-                "Running %d BackupPC_nightly jobs from %d..%d (out of 0..15)\n",
-                $Conf{MaxBackupPCNightlyJobs},
-                $start, $end - 1
-            )
-        );
+            sprintf("Running %d BackupPC_nightly jobs from %d..%d (out of 0..15)\n", $nJobs, $start, $end - 1));
 
         #
         # Now queue the $Conf{MaxBackupPCNightlyJobs} jobs.
@@ -557,7 +557,7 @@ sub Main_TryToRun_nightly
         $start *= 16;
         $end   *= 16;
         my $start0 = $start;
-        for ( my $i = 0 ; $i < $Conf{MaxBackupPCNightlyJobs} ; $i++ ) {
+        for ( my $i = 0 ; $i < $nJobs ; $i++ ) {
             #
             # The first nightly job gets the -m option (does email, log aging).
             # All jobs get the start and end options from 0..255 telling
@@ -568,7 +568,10 @@ sub Main_TryToRun_nightly
             push(@$cmd, "-r") if ( $dontRunRefCountUpdate );
             push(@$cmd, "-P", $Info->{PoolSizeNightlyPhase});
             push(@$cmd, $start);
-            $start = $start0 + int(($end - $start0) * ($i + 1) / $Conf{MaxBackupPCNightlyJobs});
+            #
+            # each file with reference counts covers two of these parts, so $start has to be even
+            #
+            $start = $start0 + 2 * int(($end - $start0) * ($i + 1) / $nJobs / 2);
             push(@$cmd, $start - 1);
             my $job = $bpc->adminJob($i);
             unshift(
