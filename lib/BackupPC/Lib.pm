@@ -1682,6 +1682,33 @@ sub glob2re
     return $glob;
 }
 
+#
+# Prepare the attributes of a new backup and of the preceding one, which gets the previous attributes of
+# everything that changes:
+#   - keep the information that a file was created later if a directory is read again
+#   - write the previous attributes always before the new ones, so that they aren't lost if we are killed
+# BackupPC::XS needs to be newer than 0.63 for this.
+#
+sub AttribCacheInit
+{
+    my($bpc, $attrNew, $attrOld) = @_;
+
+    $attrOld->keepDeleted(1)          if ( $attrOld->can("keepDeleted") );
+    $attrNew->setFlushFirst($attrOld) if ( $attrNew->can("setFlushFirst") );
+}
+
+#
+# Request that the references of a backup are counted again
+#
+sub RefCountRequestFsck
+{
+    my($bpc, $host, $num, $name) = @_;
+    my $dir = $bpc->TopDir() . "/pc/$host/$num/refCnt";
+
+    mkdir($dir, 0770) if ( !-d $dir );
+    open(my $fh, ">", "$dir/needFsck.$name");
+}
+
 sub flushXSLibMesgs()
 {
     my $msg = BackupPC::XS::Lib::logMsgGet();

@@ -265,6 +265,7 @@ sub start
               BackupPC::XS::AttribCache::new($t->{client}, $t->{lastBkupNum}, $t->{shareName}, $t->{compress});
             $t->{DeltaOld} = BackupPC::XS::DeltaRefCnt::new("$TopDir/pc/$t->{client}/$t->{lastBkupNum}");
             $t->{AttrOld}->setDeltaInfo($t->{DeltaOld});
+            $bpc->AttribCacheInit($t->{AttrNew}, $t->{AttrOld});
         }
         $t->logWrite("ftp inPlace = $t->{inPlace}, newBkupNum = $t->{newBkupNum}, lastBkupNum = $t->{lastBkupNum}\n",
             4);
@@ -272,11 +273,25 @@ sub start
 
         $t->backup();
 
-        $t->{AttrNew}->flush(1);
+        my $errCnt = $t->{AttrNew}->flush(1) || 0;
         $bpc->flushXSLibMesgs();
         if ( $t->{AttrOld} ) {
-            $t->{AttrOld}->flush(1);
+            $errCnt += $t->{AttrOld}->flush(1) || 0;
             $bpc->flushXSLibMesgs();
+        }
+        foreach my $attr ( grep({ $_ && $_->can("errorCnt") } $t->{AttrNew}, $t->{AttrOld}) ) {
+            #
+            # errors before, when the cache was full
+            #
+            $errCnt += $attr->errorCnt();
+        }
+        if ( $errCnt ) {
+            #
+            # the backup isn't complete
+            #
+            $t->{xferErrCnt} += $errCnt;
+            $t->{xferOK}  = 0;
+            $t->{_errStr} = "can't write attributes";
         }
 
         if ( $t->{logLevel} >= 6 ) {
@@ -1118,7 +1133,11 @@ sub moveFileToOld
             my $pathOld = $AttrOld->getFullMangledPath($f->{name});
             $t->logWrite("moveFileToOld(..., $f->{name}): renaming $pathNew to $pathOld\n", 5);
             $t->pathCreate($pathOld);
-            $AttrNew->flush(0, $f->{name});
+            if ( $AttrNew->flush(0, $f->{name}) ) {
+                $t->logWrite("moveFileToOld(..., $f->{name}): can't write the attributes below $pathNew\n");
+                $t->{xferErrCnt}++;
+                return;
+            }
             if ( !rename($pathNew, $pathOld) ) {
                 $t->logWrite(sprintf(
                     "moveFileToOld(..., %s: can't rename %s to %s ($!, %d, %d, %d)\n",
@@ -1126,8 +1145,12 @@ sub moveFileToOld
                 ));
                 $t->{xferErrCnt}++;
             } else {
-                BackupPC::XS::DirOps::refCountAll($pathOld, $a->{compress}, -1, $DeltaNew);
-                BackupPC::XS::DirOps::refCountAll($pathOld, $a->{compress}, 1,  $DeltaOld);
+                if (   BackupPC::XS::DirOps::refCountAll($pathOld, $a->{compress}, -1, $DeltaNew)
+                    || BackupPC::XS::DirOps::refCountAll($pathOld, $a->{compress}, 1, $DeltaOld) ) {
+                    $t->{xferErrCnt}++;
+                    $t->{bpc}->RefCountRequestFsck($t->{client}, $_, "ftp")
+                      foreach ( $t->{newBkupNum}, $t->{lastBkupNum} );
+                }
                 $t->copyInodes($f->{name});
                 $AttrOld->set($f->{name}, $a, 1);
             }

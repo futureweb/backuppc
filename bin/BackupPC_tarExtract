@@ -148,6 +148,7 @@ if ( !$Inplace ) {
     $AttrOld  = BackupPC::XS::AttribCache::new($client, $lastBkupNum, $ShareNameUM, $Backups[$lastBkupIdx]{compress});
     $DeltaOld = BackupPC::XS::DeltaRefCnt::new("$TopDir/pc/$client/$lastBkupNum");
     $AttrOld->setDeltaInfo($DeltaOld);
+    $bpc->AttribCacheInit($AttrNew, $AttrOld);
 }
 
 #
@@ -177,7 +178,15 @@ my $TarReadHdrCnt     = 0;
 print("$0 starting... (XferLogLevel = $Conf{XferLogLevel})\n");
 
 binmode(STDIN);
-1 while ( !$Abort && TarReadFile(*STDIN) );
+while ( !$Abort && TarReadFile(*STDIN) ) {
+    #
+    # Nothing else can be stored if the cached attributes can't be written.  Stop without any other change.
+    #
+    next if ( !grep({ $_ && $_->can("errorCnt") && $_->errorCnt() } $AttrNew, $AttrOld) );
+    $bpc->flushXSLibMesgs();
+    print("BackupPC_tarExtract: can't write attributes; stopping\n");
+    exit(1);
+}
 1 while ( !$Abort && sysread(STDIN, my $discard, 1024) );
 dirCacheFlush();
 $bpc->flushXSLibMesgs();
@@ -491,14 +500,22 @@ sub moveFileToOld
             print("moveFileToOld(..., $f->{name}): renaming $pathNew to $pathOld\n")
               if ( $Conf{XferLogLevel} >= 3 );
             pathCreate($pathOld);
-            $AttrNew->flush(0, $f->{name});
+            if ( $AttrNew->flush(0, $f->{name}) ) {
+                print("moveFileToOld(..., $f->{name}): can't write the attributes below $pathNew\n");
+                $Errors++;
+                $FatalErrors++;
+                return;
+            }
             if ( !rename($pathNew, $pathOld) ) {
                 printf("moveFileToOld(..., %s: can't rename %s to %s ($!, %d, %d, %d)\n",
                     $f->{name}, $pathNew, $pathOld, -e $pathNew, -e $pathOld, -d $pathOld);
                 $Errors++;
             } else {
-                BackupPC::XS::DirOps::refCountAll($pathOld, $a->{compress}, -1, $DeltaNew);
-                BackupPC::XS::DirOps::refCountAll($pathOld, $a->{compress}, 1,  $DeltaOld);
+                if (   BackupPC::XS::DirOps::refCountAll($pathOld, $a->{compress}, -1, $DeltaNew)
+                    || BackupPC::XS::DirOps::refCountAll($pathOld, $a->{compress}, 1, $DeltaOld) ) {
+                    $Errors++;
+                    $bpc->RefCountRequestFsck($client, $_, "tarExtract") foreach ( $newBkupNum, $lastBkupNum );
+                }
                 copyInodes($f->{name});
                 $AttrOld->set($f->{name}, $a, 1);
             }
@@ -540,7 +557,10 @@ sub TarReadFile
         #
         dirCacheNewDir($f->{name});
         my $pathNew = $AttrNew->getFullMangledPath($f->{name});
-        if ( -d $pathNew ) {
+        #
+        # a directory without an entry doesn't belong to the backup; it's the rest of an interrupted one
+        #
+        if ( -d $pathNew && $a && $a->{type} == BPC_FTYPE_DIR ) {
             logFileAction("same", $f) if ( $Conf{XferLogLevel} >= 1 );
             $same = 1;
         } else {
@@ -993,13 +1013,17 @@ sub exitMesg
             $AttrNew->set("/", $fNew);
         }
 
-        $AttrNew->flush(1);
+        $FatalErrors++ if ( $AttrNew->flush(1) );
         $bpc->flushXSLibMesgs();
     }
     if ( $AttrOld ) {
-        $AttrOld->flush(1);
+        $FatalErrors++ if ( $AttrOld->flush(1) );
         $bpc->flushXSLibMesgs();
     }
+    #
+    # errors when the cache was full
+    #
+    $FatalErrors++ if ( grep({ $_ && $_->can("errorCnt") && $_->errorCnt() } $AttrNew, $AttrOld) );
 
     if ( $Conf{XferLogLevel} >= 6 ) {
         print("RefCnt Deltas for new #$newBkupNum:\n");
