@@ -190,8 +190,13 @@ if ( $Backups[$lastIdx]{version} >= 4 ) {
     #
     $Backups[$lastIdx]{noFill} = 1;
     print("Copying backup #$lastNum to #$newNum\n") if ( $LogLevel >= 1 );
+    $BackupPC::DirOps::ReadErrCnt = 0;
     copy_v4_file(".", ".");
     BackupPC::DirOps::find($bpc, {wanted => \&copy_v4_file}, ".", 1);
+    if ( $BackupPC::DirOps::ReadErrCnt ) {
+        print(STDERR "BackupPC_backupDuplicate: can't read $BackupPC::DirOps::ReadErrCnt directories\n");
+        $ErrorCnt += $BackupPC::DirOps::ReadErrCnt;
+    }
     $Backups[$lastIdx]{noFill} = 0 if ( $ErrorCnt == 0 );
     printProgress(1);
 } else {
@@ -229,6 +234,14 @@ if ( $Backups[$lastIdx]{version} >= 4 ) {
     $Backups[$newIdx]{inodeLast} = $Inode + 1;
     $ErrorCnt++ if ( $deltaInfo->flush() );
     printProgress();
+}
+
+if ( $ErrorCnt > 0 ) {
+    #
+    # Files can be missing in the copy.  BackupPC_dump doesn't make an incremental backup with tar or smb then, since
+    # this only gets the changed files.  It removes this file after the next complete backup.
+    #
+    open(my $fh, ">", "$DestDir/refCnt/copyErrors");
 }
 
 #

@@ -546,4 +546,37 @@ subtest(
     }
 );
 
+SKIP: {
+    skip("root can read each file", 1) if ( $> == 0 );
+    subtest(
+        "the last backup can't be copied completely" => sub {
+            $t = TestBackupPC->new();
+            $t->client(map { ("dir$_/file" => "$_\n") } 1 .. 9);
+            config();
+            is($t->dump("-f"), 0, "full backup");
+            my($dir) = glob("$t->{dir}/data/pc/h1/0/f*/fdir7");
+            chmod(0, $dir);
+            change("a");
+            change("new");
+            #
+            # the transfer fails too; the partial backup must not be the base of an incremental one
+            #
+            my $conf = "$t->{dir}/conf/config.pl";
+            $t->write("$t->{dir}/install/cut", "#!/bin/sh\n$tar \"\$@\" | head -c 3000\n", 0755);
+            $t->write($conf, $t->read($conf) . "\$Conf{TarClientPath} = '$t->{dir}/install/cut';\n");
+            is($t->dump("-i"), undef, "backup fails") or diag($t->{output});
+            like($t->read("$t->{dir}/data/pc/h1/backups"), qr/^1\tpartial\t/m, "there is a partial one");
+            config();
+            my $num = $t->dump("-i");
+            $t->backupsOk("the next one has all the files", $num);
+            $num = $t->dump("-f");
+            change("new");
+            $num = $t->dump("-i");
+            like($t->read("$t->{dir}/data/pc/h1/backups"), qr/^$num\tincr\t/m, "and then there is an incremental one");
+            $t->backupsOk("with all the files", $num);
+            chmod(0750, $dir);
+        }
+    );
+}
+
 done_testing();

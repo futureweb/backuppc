@@ -507,6 +507,11 @@ if ( $opts{f} || (!$opts{i} && !$opts{I} && $needs_full) || ($opts{F} && $needs_
 } else {
     NothingToDo();
 }
+#
+# a partial backup must not be based on an incomplete copy of the one before (see BackupPC_backupDuplicate)
+#
+$type = "full"
+  if ( $Conf{XferMethod} =~ /^(tar|smb)$/ && defined($lastBkupNum) && -e "$Dir/$lastBkupNum/refCnt/copyErrors" );
 
 print(  "Backup type: type = $type, needs_full = $needs_full, needs_incr = $needs_incr, lastFullTime = $lastFullTime,"
       . " opts{f} = $opts{f}, opts{i} = $opts{i}, opts{F} = $opts{F}\n")
@@ -873,6 +878,14 @@ if ( $doDuplicate ) {
         print($LogFd $bpc->timeStamp, "dump failed: BackupPC_backupDuplicate failed\n");
         print("dump failed: BackupPC_backupDuplicate failed\n");
         exit(1);
+    }
+    if ( $type ne "full" && $Conf{XferMethod} =~ /^(tar|smb)$/ && -e "$Dir/$newBkupNum/refCnt/copyErrors" ) {
+        #
+        # Files are missing in the copy, and an incremental only gets the changed ones
+        #
+        print($LogFd $bpc->timeStamp, "the last backup couldn't be copied completely; doing a full backup\n");
+        $XferLOG->write(\"The last backup couldn't be copied completely; doing a full backup\n");
+        $type = "full";
     }
 }
 
@@ -1443,6 +1456,7 @@ if ( $BackupCase == 4 && ($lastBkupType eq "partial" || $lastBkupType eq "active
 }
 
 my $newNum = BackupSave();
+unlink("$Dir/$newNum/refCnt/copyErrors");
 
 my $otherCount = $stat{xferErrCnt} - $stat{xferBadFileCnt} - $stat{xferBadShareCnt};
 $stat{fileCnt}         ||= 0;
