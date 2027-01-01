@@ -194,6 +194,7 @@ foreach my $h ( defined($opts{h}) ? ($opts{h}) : sort(keys(%$Hosts)) ) {
             }
         }
 
+        my $errorCntPrev = $ErrorCnt;
         createFsckFile($DestDir);
         $bpc->flushXSLibMesgs();
 
@@ -203,9 +204,14 @@ foreach my $h ( defined($opts{h}) ? ($opts{h}) : sort(keys(%$Hosts)) ) {
             next;
         }
 
+        $BackupPC::DirOps::ReadErrCnt = 0;
         update_v3_dir("attrib", ".");
         BackupPC::DirOps::find($bpc, {wanted => \&update_v3_dir}, ".", 1);
-        $DeltaInfo->flush();
+        if ( $BackupPC::DirOps::ReadErrCnt ) {
+            print("BackupPC_migrateV3toV4: can't read $BackupPC::DirOps::ReadErrCnt directories\n");
+            $ErrorCnt += $BackupPC::DirOps::ReadErrCnt;
+        }
+        $ErrorCnt += $DeltaInfo->flush() || 0;
         $bpc->flushXSLibMesgs();
         printProgress();
         if ( (my $errCnt = BackupPC::XS::Lib::logErrorCntGet()) > 0 ) {
@@ -213,7 +219,16 @@ foreach my $h ( defined($opts{h}) ? ($opts{h}) : sort(keys(%$Hosts)) ) {
             $ErrorCnt += $errCnt;
         }
         $bpc->flushXSLibMesgs();
-        unlink("$DestDir/refCnt/needFsck.mig") if ( $ErrorCnt == 0 );
+        if ( $ErrorCnt != $errorCntPrev ) {
+            #
+            # the new backup isn't complete
+            #
+            print("BackupPC_migrateV3toV4: got errors; keeping the V3 backup in $SrcDir and removing $DestDir\n");
+            chdir("$TopDir/pc/$Host");
+            BackupPC::DirOps::RmTreeQuiet($bpc, $DestDir, -2);
+            next;
+        }
+        unlink("$DestDir/refCnt/needFsck.mig");
         $bkupNum2LastInode->{$Backups[$i]{num}} = $Inode;
         #
         # move $DestDir to $SrcDir and then remove $SrcDir
@@ -276,21 +291,30 @@ sub update_v3_dir
 
     print("update_v3_dir name = $name, path = $path\n") if ( $LogLevel >= 6 );
 
-    return if ( !-d $path );
+    my @stat = stat($path);
+    if ( !@stat ) {
+        print("BackupPC_migrateV3toV4: can't stat $path: $!\n");
+        $ErrorCnt++;
+    }
+    return if ( !S_ISDIR($stat[2]) );
 
     $name = "attrib";
 
     my $attrOld = BackupPC::XS::Attrib::new($Compress);
     my $attr    = BackupPC::XS::Attrib::new($Compress);
-    if ( -f "$path/attrib" && !$attrOld->read($path, $name) ) {
-        print("BackupPC_migrateV3toV4: can't read attribute file $path/$name\n");
-        $ErrorCnt++;
-    }
     my $attrAll = {};
     #
     # populate attrAll with the files in the directory
     #
     my $dirEntries = BackupPC::DirOps::dirRead($bpc, $path);
+    #
+    # BackupPC::XS returns no attributes and no error if it can't find the file
+    #
+    if ( grep({ $_->{name} eq "attrib" } @$dirEntries)
+        && (!$attrOld->read($path, $name) || !%{$attrOld->get() || {}} && grep({ $_->{name} =~ /^f/ } @$dirEntries)) ) {
+        print("BackupPC_migrateV3toV4: can't read attribute file $path/$name\n");
+        $ErrorCnt++;
+    }
     foreach my $e ( @$dirEntries ) {
         my $file = $e->{name};
         next if ( $file !~ /^f/ );
@@ -306,6 +330,11 @@ sub update_v3_dir
         #
         my @s    = stat("$path/$file");
         my $size = 0;
+        if ( !@s ) {
+            print("BackupPC_migrateV3toV4: unable to stat $path/$file\n");
+            $ErrorCnt++;
+            next;
+        }
         if ( S_ISREG($s[2]) ) {
             if ( !$Compress ) {
                 $size = $s[7];
@@ -318,11 +347,15 @@ sub update_v3_dir
                     print("BackupPC_migrateV3toV4: can't open $path/$file");
                     $ErrorCnt++;
                 } else {
-                    my($data);
-                    while ( $f->read(\$data, 65636 * 8) > 0 ) {
+                    my($data, $ret);
+                    while ( ($ret = $f->read(\$data, 65636 * 8)) > 0 ) {
                         $size += length($data);
                     }
                     $f->close;
+                    if ( $ret < 0 ) {
+                        print("BackupPC_migrateV3toV4: can't read $path/$file\n");
+                        $ErrorCnt++;
+                    }
                 }
             }
         }
@@ -362,6 +395,7 @@ sub update_v3_dir
         # there nothing more to do
         #
         if ( !$copyFile || length($a->{digest}) ) {
+            $DeltaInfo->update($Compress, $a->{digest}, 1) if ( length($a->{digest}) );
             $attr->set($a->{name}, $a);
             next;
         }
@@ -383,6 +417,7 @@ sub update_v3_dir
                 my $digestStr = unpack("H*", $a->{digest});
                 print("$a->{name}: found inode $inode -> digest = $digestStr\n") if ( $LogLevel >= 4 );
             }
+            $DeltaInfo->update($Compress, $a->{digest}, 1) if ( length($a->{digest}) );
             $attr->set($a->{name}, $a);
             next;
         }
@@ -488,13 +523,20 @@ sub update_v3_dir
             #
             $f->rewind();
             my $pw = BackupPC::XS::PoolWrite::new($Compress);
-            while ( $f->read(\$data, 1 << 20) > 0 ) {
+            while ( ($thisRead = $f->read(\$data, 1 << 20)) > 0 ) {
                 $pw->write(\$data);
                 $size += length($data);
             }
             $f->close();
             my($match, $poolSize, $errorCnt);
+            my $digestRead = $digest4;
             ($match, $digest4, $poolSize, $errorCnt) = $pw->close();
+            if (   $thisRead < 0
+                || substr($digest4, 0, length($digestRead)) ne $digestRead
+                || !poolFileOk($digest4, $digestRead) ) {
+                print("BackupPC_migrateV3toV4: can't copy $fullPath to the pool\n");
+                $errorCnt++;
+            }
             if ( $LogLevel >= 5 ) {
                 my $digestStr = unpack("H*", $digest4);
                 print(
@@ -502,6 +544,7 @@ sub update_v3_dir
                 ) if ( $LogLevel >= 6 );
             }
             $ErrorCnt += $errorCnt;
+            next if ( $errorCnt );
         }
         $a->{digest} = $digest4;
         $attr->set($a->{name}, $a);
@@ -513,12 +556,34 @@ sub update_v3_dir
         print("BackupPC_migrateV3toV4: can't mkpath $DestDir/$path\n");
         $ErrorCnt++;
     }
-    if ( !$attr->write("$DestDir/$path", $name, undef, $DeltaInfo) ) {
+    my $attrCheck = BackupPC::XS::Attrib::new($Compress);
+    if (  !$attr->write("$DestDir/$path", $name, undef, $DeltaInfo)
+        || keys(%$attrAll)
+        && (!$attrCheck->read("$DestDir/$path", $name)
+            || keys(%{$attrCheck->get() || {}}) != keys(%{$attr->get() || {}})) ) {
         print("BackupPC_migrateV3toV4: write to $DestDir/$path/$name failed\n");
         $ErrorCnt++;
     }
     printProgress() if ( $FileCnt >= $FileCntNext );
     $bpc->flushXSLibMesgs();
+}
+
+#
+# Older versions of BackupPC::XS don't report all write errors, and the original is removed later.  So read a new
+# pool file again.
+#
+sub poolFileOk
+{
+    my($digest, $digestRead) = @_;
+    my $f = BackupPC::XS::FileZIO::open($bpc->MD52Path($digest, $Compress), 0, $Compress) || return 0;
+    my $md5 = Digest::MD5->new();
+    my($ret, $data);
+
+    while ( ($ret = $f->read(\$data, 1 << 20)) > 0 ) {
+        $md5->add($data);
+    }
+    $f->close();
+    return $ret == 0 && $md5->digest() eq $digestRead;
 }
 
 #
