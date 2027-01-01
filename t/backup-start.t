@@ -5,6 +5,7 @@
 use strict;
 use warnings;
 
+use File::Path;
 use FindBin;
 use Test::More;
 use Fcntl qw(:flock);
@@ -74,7 +75,7 @@ sub interrupted
     my $tar   = "$t->{dir}/install/bin/BackupPC_tarCreate";
 
     $t->save();
-    my @nums = $t->nums();
+    my @nums = grep { $t->{expected}{$_} } $t->nums();
     for ( $steps = 1 ; $steps < 1000 ; $steps++ ) {
         $t->reset();
         $t->client("during" => "backup $steps\n");
@@ -349,6 +350,57 @@ subtest(
             ok($next, "it is repeated later");
             $t->backupsOk("all of them are complete", 0, $num, $next);
         }
+    }
+);
+
+subtest(
+    "the list of backups couldn't be written for the first backup" => sub {
+        my $t = TestBackupPC->new();
+        $t->config();
+        $t->client("a" => "1\n");
+        mkpath("$t->{dir}/data/pc/h1/0/refCnt");
+        $t->write("$t->{dir}/data/pc/h1/0/backupInfo", "%backupInfo = ('num' => 0);\n");
+        is($t->dump("-f"), 0, "the next backup works");
+        $t->backupsOk("it is complete");
+    }
+);
+
+subtest(
+    "the list of backups is lost" => sub {
+        my $t = TestBackupPC->new();
+        $t->config();
+        $t->client("a" => "1\n");
+        $t->dump("-f");
+        $t->client("b" => "2\n");
+        $t->dump("-i");
+        my $list = $t->read("$t->{dir}/data/pc/h1/backups");
+        $t->write("$t->{dir}/data/pc/h1/backups", "");
+        $t->client("c" => "3\n");
+        is($t->dump("-i"), undef, "no backup");
+        like($t->{output}, qr/backups is missing or empty/, "message");
+        $t->run("BackupPC_fixupBackupSummary", "h1");
+        my $num = $t->dump("-i");
+        is($num, 2, "next backup after the repair") or diag($t->{output});
+        $t->backupsOk("all backups");
+    }
+);
+
+subtest(
+    "the first backup is killed after each step" => sub {
+        my $t = TestBackupPC->new();
+        $t->{expected} = {};
+        $t->client("a" => "1\n");
+        $t->save();
+        my @failed;
+        for ( my $steps = 1 ; $steps < 1000 ; $steps++ ) {
+            $t->reset();
+            my $killed = $t->runKilled($steps, "BackupPC_dump", "-m", "-f", "h1");
+            my $num    = $t->dump("-f");
+            push(@failed, "after step $steps: $t->{output}") if ( !defined($num) || $t->wrong($num) );
+            last                                             if ( !$killed );
+            $steps += 4                                      if ( $steps > 12 && !$ENV{TEST_ALL_STEPS} );
+        }
+        is(scalar(@failed), 0, "the next one is always complete") or diag($failed[0]);
     }
 );
 

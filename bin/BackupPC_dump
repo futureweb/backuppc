@@ -420,6 +420,11 @@ if ( defined($deleteErr) ) {
 # that it is filled and it exists.
 #
 ReadBackupsOrExit();
+if ( defined(my $err = BackupListMissing()) ) {
+    print($LogFd $bpc->timeStamp, "dump failed: $err\n");
+    print("dump failed: $err\n");
+    exit(1);
+}
 if (   @Backups
     && ($Backups[-1]{version} ne "" && $Backups[-1]{version} !~ /^[23]\./)
     && ($Backups[-1]{noFill} || !BackupDirExists($Backups[-1]{num})) ) {
@@ -2178,6 +2183,20 @@ sub ReadBackupsOrExit
     print($LogFd $bpc->timeStamp, "dump failed: $err\n");
     print("dump failed: $err\n");
     exit(1);
+}
+
+#
+# If the list of backups is lost, a new backup #0 would replace an existing one, and the pool files of the
+# others would be removed.  Returns an error message in this case.
+#
+sub BackupListMissing
+{
+    return if ( @Backups );
+    my @nums = grep { /^\d+$/ && !$bpc->BackupIsEmpty("$Dir/$_") && $bpc->BackupDeleteState($client, $_) eq "" }
+      @{BackupPC::DirOps::dirReadNames($bpc, $Dir) || []};
+    return if ( !@nums );
+    return "$Dir/backups is missing or empty, but there are " . @nums . " backups; please restore it from"
+      . " $Dir/backups.old, or run BackupPC_fixupBackupSummary";
 }
 
 #
